@@ -73,6 +73,10 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".diag"
+        }
+
         release {
             isMinifyEnabled = false
 
