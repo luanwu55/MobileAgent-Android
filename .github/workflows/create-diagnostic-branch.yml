@@ -14,7 +14,7 @@ jobs:
       - name: Checkout v1.1.0
         uses: actions/checkout@v4
         with:
-          ref: 31e3662d4bec9d8101997a2bd6f63a2c6d04e153
+          ref: fix/local-vlm-diagnostics
           fetch-depth: 0
           submodules: recursive
 
@@ -32,13 +32,6 @@ jobs:
           yes | sdkmanager --licenses || true
           sdkmanager --channel=1 "ndk;30.0.14904198"
           sdkmanager "cmake;3.22.1"
-
-      - name: Create repair branch
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c fix/local-vlm-diagnostics
-          git push origin HEAD:refs/heads/fix/local-vlm-diagnostics
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
