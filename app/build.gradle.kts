@@ -74,7 +74,7 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = ".diag"
+            applicationIdSuffix = ".diag2"
         }
 
         release {
