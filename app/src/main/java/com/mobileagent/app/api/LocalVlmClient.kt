@@ -12,6 +12,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * On-device VLM client — runs fully on the phone via llama.cpp + libmtmd.
@@ -27,15 +31,62 @@ class LocalVlmClient(
     @Volatile
     private var ready = false
 
+    private val appContext = context.applicationContext
+
+    /**
+     * Write diagnostic records to both Logcat and a persistent file.
+     * Each record is closed immediately to preserve logs before native crashes.
+     */
+    private fun diag(message: String, error: Throwable? = null) {
+        if (error == null) {
+            Log.i(TAG, message)
+        } else {
+            Log.e(TAG, message, error)
+        }
+
+        try {
+            synchronized(fileLock) {
+                val dir = File(appContext.filesDir, "diagnostics")
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+
+                val file = File(dir, "local-vlm.log")
+                val timestamp = SimpleDateFormat(
+                    "yyyy-MM-dd HH:mm:ss.SSS",
+                    Locale.US
+                ).format(Date())
+
+                FileOutputStream(file, true).bufferedWriter(Charsets.UTF_8).use {
+                    it.append(timestamp)
+                    it.append(" | elapsed=")
+                    it.append(SystemClock.elapsedRealtime().toString())
+                    it.append(" | ")
+                    it.append(message)
+                    it.newLine()
+
+                    if (error != null) {
+                        it.append(Log.getStackTraceString(error))
+                        it.newLine()
+                    }
+
+                    it.flush()
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "DIAG FILE_WRITE_FAILED: ${e.message}", e)
+        }
+    }
+
     private fun ensureEngine(): Boolean {
         if (ready) return true
 
         val start = SystemClock.elapsedRealtime()
-        Log.i(TAG, "DIAG ENGINE_LOAD_START")
+        diag("DIAG ENGINE_LOAD_START")
 
         val entry = ModelManifest.findById(config.localModelId)
         if (entry == null) {
-            Log.e(TAG, "unknown local model id: ${config.localModelId}")
+            diag("DIAG ENGINE_LOAD_FAILED unknown local model id: ${config.localModelId}")
             return false
         }
 
@@ -44,15 +95,14 @@ class LocalVlmClient(
         val mmproj = File(dir, entry.mmproj.fileName)
 
         if (!base.exists() || !mmproj.exists()) {
-            Log.e(
-                TAG,
-                "model files missing for ${entry.id} " +
-                    "(base=${base.exists()}, mmproj=${mmproj.exists()})"
+            diag(
+                "DIAG ENGINE_LOAD_FAILED model files missing " +
+                    "base=${base.exists()} mmproj=${mmproj.exists()}"
             )
             return false
         }
 
-        Log.i(TAG, "DIAG MODEL_FILES_OK")
+        diag("DIAG MODEL_FILES_OK")
 
         ready = engine.load(
             base.absolutePath,
@@ -62,10 +112,10 @@ class LocalVlmClient(
         )
 
         val elapsed = SystemClock.elapsedRealtime() - start
-        Log.i(TAG, "DIAG ENGINE_LOAD_END success=$ready elapsed=${elapsed}ms")
+        diag("DIAG ENGINE_LOAD_END success=$ready elapsed=${elapsed}ms")
 
         if (!ready) {
-            Log.e(TAG, "native engine failed to load: ${entry.id}")
+            diag("DIAG ENGINE_LOAD_FAILED native engine failed: ${entry.id}")
         }
 
         return ready
@@ -78,13 +128,14 @@ class LocalVlmClient(
     ): Result<String> = withContext(Dispatchers.Default) {
 
         val requestStart = SystemClock.elapsedRealtime()
-        Log.i(TAG, "DIAG REQUEST_START images=${images.size}")
+        diag("DIAG REQUEST_START images=${images.size}")
 
         mutex.withLock {
             runCatching {
                 val lockElapsed =
                     SystemClock.elapsedRealtime() - requestStart
-                Log.i(TAG, "DIAG MUTEX_ACQUIRED elapsed=${lockElapsed}ms")
+
+                diag("DIAG MUTEX_ACQUIRED elapsed=${lockElapsed}ms")
 
                 val loadStart = SystemClock.elapsedRealtime()
 
@@ -95,8 +146,7 @@ class LocalVlmClient(
                     )
                 }
 
-                Log.i(
-                    TAG,
+                diag(
                     "DIAG ENGINE_READY elapsed=" +
                         "${SystemClock.elapsedRealtime() - loadStart}ms"
                 )
@@ -107,7 +157,7 @@ class LocalVlmClient(
                     "$systemPrompt\n\n$textPrompt"
                 }
 
-                Log.i(TAG, "DIAG IMAGE_ENCODING_START count=${images.size}")
+                diag("DIAG IMAGE_ENCODING_START count=${images.size}")
 
                 val encodeStart = SystemClock.elapsedRealtime()
 
@@ -115,8 +165,7 @@ class LocalVlmClient(
                     val imageStart = SystemClock.elapsedRealtime()
                     val jpeg = encodeJpeg(bitmap)
 
-                    Log.i(
-                        TAG,
+                    diag(
                         "DIAG IMAGE_ENCODED index=$index " +
                             "size=${jpeg.size} bytes " +
                             "elapsed=${SystemClock.elapsedRealtime() - imageStart}ms"
@@ -125,14 +174,12 @@ class LocalVlmClient(
                     jpeg
                 }.toTypedArray()
 
-                Log.i(
-                    TAG,
+                diag(
                     "DIAG IMAGE_ENCODING_END elapsed=" +
                         "${SystemClock.elapsedRealtime() - encodeStart}ms"
                 )
 
-                Log.i(
-                    TAG,
+                diag(
                     "DIAG JNI_PREDICT_START " +
                         "images=${jpegs.size} promptChars=${prompt.length}"
                 )
@@ -141,8 +188,7 @@ class LocalVlmClient(
 
                 val out = engine.predict(prompt, jpegs, MAX_TOKENS)
 
-                Log.i(
-                    TAG,
+                diag(
                     "DIAG JNI_PREDICT_END elapsed=" +
                         "${SystemClock.elapsedRealtime() - predictStart}ms " +
                         "outputChars=${out.length}"
@@ -152,16 +198,14 @@ class LocalVlmClient(
                     error("Empty response from on-device model")
                 }
 
-                Log.i(
-                    TAG,
+                diag(
                     "DIAG REQUEST_SUCCESS totalElapsed=" +
                         "${SystemClock.elapsedRealtime() - requestStart}ms"
                 )
 
                 out
             }.onFailure {
-                Log.e(
-                    TAG,
+                diag(
                     "DIAG REQUEST_FAILED totalElapsed=" +
                         "${SystemClock.elapsedRealtime() - requestStart}ms " +
                         "error=${it.message}",
@@ -173,9 +217,10 @@ class LocalVlmClient(
 
     /** Frees the cached native engine. Safe to call multiple times. */
     fun close() {
-        Log.i(TAG, "DIAG ENGINE_CLOSE")
+        diag("DIAG ENGINE_CLOSE")
         engine.free()
         ready = false
+        diag("DIAG ENGINE_CLOSE_COMPLETE")
     }
 
     private fun encodeJpeg(bitmap: Bitmap): ByteArray {
@@ -199,5 +244,7 @@ class LocalVlmClient(
         private const val N_CTX = 8192
         private const val MAX_TOKENS = 1024
         private const val JPEG_QUALITY = 85
+
+        private val fileLock = Any()
     }
 }
