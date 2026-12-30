@@ -716,53 +716,78 @@ class AgentLoop(
      * Extracts the actual screen description from Manager's Thought section.
      * Falls back to InfoPool and then to cleaned raw response text.
      */
-    private fun extractObservationAnswer(
-        managerResponse: String?,
-        infoPool: InfoPool
-    ): String {
-        val response = managerResponse.orEmpty()
+    
+private fun extractObservationAnswer(
+    managerResponse: String?,
+    infoPool: InfoPool
+): String {
+    val response = managerResponse.orEmpty()
 
-        val thought = Regex(
-            "(?is)###\\s*Thought\\s*###\\s*(.*?)(?=###\\s*Plan\\s*###|$)"
-        )
-            .find(response)
-            ?.groupValues
-            ?.get(1)
-            ?.trim()
-            .orEmpty()
+    val placeholderMarkers = listOf(
+        "[analysis of the current screen",
+        "for observation-only requests, provide the actual answer here",
+        "[your detailed reasoning",
+        "[your answer here]",
+        "[insert answer here]"
+    )
 
-        if (
-            thought.isNotBlank() &&
-            !thought.startsWith(
-                "[Analysis of the current screen",
-                ignoreCase = true
-            )
-        ) {
-            return thought
+    fun cleanCandidate(candidate: String): String {
+        val cleaned = candidate.trim()
+        val normalized = cleaned
+            .lowercase()
+            .replace(Regex("\\s+"), " ")
+
+        if (cleaned.isBlank()) {
+            return ""
         }
 
-        val savedThought = infoPool.finishThought.trim()
-
-        if (savedThought.isNotBlank()) {
-            return savedThought
+        if (placeholderMarkers.any { normalized.contains(it) }) {
+            return ""
         }
 
-        val cleanedResponse = Regex(
-            "(?is)###\\s*Plan\\s*###.*$"
-        )
-            .replace(response, "")
-            .replace(
-                Regex("(?i)###\\s*Thought\\s*###"),
-                ""
-            )
-            .trim()
-
-        if (cleanedResponse.isNotBlank()) {
-            return cleanedResponse
-        }
-
-        return "模型没有返回可读取的屏幕描述。请检查 Manager 原始响应日志。"
+        return cleaned
     }
+
+    val thought = Regex(
+        "(?is)###\\s*Thought\\s*###\\s*(.*?)(?=###\\s*Plan\\s*###|$)"
+    )
+        .find(response)
+        ?.groupValues
+        ?.get(1)
+        ?.trim()
+        .orEmpty()
+
+    cleanCandidate(thought).let {
+        if (it.isNotBlank()) {
+            return it
+        }
+    }
+
+    cleanCandidate(infoPool.finishThought).let {
+        if (it.isNotBlank()) {
+            return it
+        }
+    }
+
+    val cleanedResponse = Regex(
+        "(?is)###\\s*Plan\\s*###.*$"
+    )
+        .replace(response, "")
+        .replace(
+            Regex("(?i)###\\s*Thought\\s*###"),
+            ""
+        )
+        .trim()
+
+    cleanCandidate(cleanedResponse).let {
+        if (it.isNotBlank()) {
+            return it
+        }
+    }
+
+    return "模型没有返回有效的屏幕描述。请检查 Manager 原始响应。"
+}
+
 
     private fun isFromElementList(
         action: AgentAction,
