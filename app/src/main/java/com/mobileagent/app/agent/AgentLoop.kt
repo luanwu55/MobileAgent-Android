@@ -229,6 +229,9 @@ class AgentLoop(
         val agentMode = config.agentMode
         val useNormalized = config.coordType == "normalized"
 
+        // Classify once. Observation-only tasks must always use Manager.
+        val observationOnly = isObservationOnlyRequest(instruction)
+
         val (screenWidth, screenHeight) = controller.getScreenSize()
 
         for (step in 0 until maxSteps) {
@@ -301,7 +304,7 @@ class AgentLoop(
 
                 checkErrorThreshold(infoPool)
 
-                val needsManager = when (agentMode) {
+                val needsManager = observationOnly || when (agentMode) {
                     0 -> {
                         step == 0 ||
                             infoPool.plan.isEmpty() ||
@@ -320,6 +323,8 @@ class AgentLoop(
 
                     else -> true
                 }
+
+                var managerResponseForObservation: String? = null
 
                 if (needsManager) {
                     currentCoroutineContext().ensureActive()
@@ -343,6 +348,8 @@ class AgentLoop(
                         return
                     }
 
+                    managerResponseForObservation = managerResponse
+
                     currentCoroutineContext().ensureActive()
 
                     manager.parseResponse(
@@ -353,9 +360,10 @@ class AgentLoop(
                     val planTrimmed = infoPool.plan.trim()
 
                     if (
-                         planTrimmed.startsWith(
-                             "Finished",
-                             ignoreCase = true
+                        !observationOnly &&
+                        planTrimmed.startsWith(
+                            "Finished",
+                            ignoreCase = true
                         )
                     ) {
                         emit(
@@ -369,6 +377,31 @@ class AgentLoop(
                     }
 
                     infoPool.errorFlagPlan = false
+                }
+
+                // HARD SAFETY GUARD:
+                // Observation-only requests must never reach the Executor.
+                if (observationOnly) {
+                    val answer = extractObservationAnswer(
+                        managerResponseForObservation,
+                        infoPool
+                    )
+
+                    emit(
+                        StepResult(
+                            step = step,
+                            phase = "answer",
+                            message = "Answer: $answer",
+                            response = answer
+                        )
+                    )
+
+                    Log.i(
+                        TAG,
+                        "Observation-only request: Executor blocked"
+                    )
+
+                    return
                 }
 
                 currentCoroutineContext().ensureActive()
@@ -626,6 +659,109 @@ class AgentLoop(
                 "Agent loop finished ($maxSteps steps reached)"
             )
         )
+    }
+
+    /**
+     * Detects requests that ask only for screen observation or description.
+     * An explicit follow-up action request takes priority and disables this guard.
+     */
+    private fun isObservationOnlyRequest(instruction: String): Boolean {
+        val normalized = instruction
+            .lowercase()
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        val observationPhrases = listOf(
+            "只观察",
+            "仅观察",
+            "只查看",
+            "仅查看",
+            "只描述",
+            "仅描述",
+            "只读取",
+            "仅读取",
+            "观察当前屏幕",
+            "观察当前手机屏幕",
+            "描述当前屏幕",
+            "描述当前手机屏幕",
+            "描述屏幕",
+            "读取当前屏幕",
+            "识别当前屏幕",
+            "observe only",
+            "only observe",
+            "observation-only",
+            "describe the current screen",
+            "describe the screen",
+            "read the screen"
+        )
+
+        val hasObservationIntent =
+            observationPhrases.any { normalized.contains(it) }
+
+        if (!hasObservationIntent) {
+            return false
+        }
+
+        // If the user also explicitly asks for a subsequent action,
+        // treat it as an interactive task rather than observation-only.
+        val explicitActionPattern = Regex(
+            """(?:然后|接着|随后|再|并且|并|then|next|after that)\s*(?:请)?\s*(?:点击|打开|进入|启动|选择|输入|滑动|返回|关闭|确认|按下|tap|click|open|enter|launch|select|type|swipe|press)|(?:请|帮我|替我|please|help me)\s*(?:点击|打开|进入|启动|选择|输入|滑动|返回|关闭|确认|按下|tap|click|open|enter|launch|select|type|swipe|press)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        return !explicitActionPattern.containsMatchIn(normalized)
+    }
+
+    /**
+     * Extracts the actual screen description from Manager's Thought section.
+     * Falls back to InfoPool and then to cleaned raw response text.
+     */
+    private fun extractObservationAnswer(
+        managerResponse: String?,
+        infoPool: InfoPool
+    ): String {
+        val response = managerResponse.orEmpty()
+
+        val thought = Regex(
+            "(?is)###\\s*Thought\\s*###\\s*(.*?)(?=###\\s*Plan\\s*###|$)"
+        )
+            .find(response)
+            ?.groupValues
+            ?.get(1)
+            ?.trim()
+            .orEmpty()
+
+        if (
+            thought.isNotBlank() &&
+            !thought.startsWith(
+                "[Analysis of the current screen",
+                ignoreCase = true
+            )
+        ) {
+            return thought
+        }
+
+        val savedThought = infoPool.finishThought.trim()
+
+        if (savedThought.isNotBlank()) {
+            return savedThought
+        }
+
+        val cleanedResponse = Regex(
+            "(?is)###\\s*Plan\\s*###.*$"
+        )
+            .replace(response, "")
+            .replace(
+                Regex("(?i)###\\s*Thought\\s*###"),
+                ""
+            )
+            .trim()
+
+        if (cleanedResponse.isNotBlank()) {
+            return cleanedResponse
+        }
+
+        return "模型没有返回可读取的屏幕描述。请检查 Manager 原始响应日志。"
     }
 
     private fun isFromElementList(
