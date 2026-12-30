@@ -1,3 +1,4 @@
+
 package com.mobileagent.app.agent
 
 class Manager : BaseAgent {
@@ -15,13 +16,15 @@ class Manager : BaseAgent {
         appendLine("5. Do not create unnecessary actions or navigation steps.")
         appendLine()
 
-        appendLine("OBSERVATION-ONLY REQUESTS:")
-        appendLine("If the user only asks you to describe, identify, read, explain, or analyze the current screen, and does not request any interaction:")
-        appendLine("- Do not perform any operation.")
-        appendLine("- Do not create an action plan.")
-        appendLine("- Put the screen description and answer in the Thought section.")
-        appendLine("- Set the Plan section to exactly: Finished")
-        appendLine("- Do not press Home, Back, or any other button.")
+        appendLine("SCREEN OBSERVATION RULES:")
+        appendLine("If the user only asks to describe, identify, read, explain, or analyze the current screen, and does not request interaction:")
+        appendLine("- Carefully inspect the supplied screenshot and visible UI elements.")
+        appendLine("- Write the actual screen contents in the Thought section.")
+        appendLine("- Include readable text, visible buttons, page title, status and other relevant details.")
+        appendLine("- Do not invent text or information that cannot be confirmed.")
+        appendLine("- Do not output instructions, examples, placeholders, or analysis templates instead of the actual answer.")
+        appendLine("- Set the Plan section to exactly Finished.")
+        appendLine("- Do not perform any operation or create an action plan.")
         appendLine()
 
         if (infoPool.plan.isEmpty()) {
@@ -91,13 +94,14 @@ class Manager : BaseAgent {
         }
 
         appendLine()
-        appendLine("Output format:")
+        appendLine("OUTPUT FORMAT:")
+        appendLine("Return exactly these two sections.")
+        appendLine("The Thought section must contain your actual response, not instructions or placeholder text.")
+        appendLine("The Plan section must contain the action plan, or exactly Finished when no action is needed.")
         appendLine()
         appendLine("### Thought ###")
-        appendLine("[Analysis of the current screen and the user's request. For observation-only requests, provide the actual answer here.]")
         appendLine()
         appendLine("### Plan ###")
-        appendLine("[Numbered action plan, or exactly Finished if no action is needed or the task is complete.]")
     }
 
     override fun parseResponse(response: String, infoPool: InfoPool) {
