@@ -1,4 +1,3 @@
-
 package com.mobileagent.app.api
 
 import android.os.SystemClock
@@ -6,12 +5,20 @@ import android.util.Log
 
 /**
  * Thin Kotlin facade over the native llama.cpp + libmtmd engine.
+ *
+ * All native handle operations are serialized by nativeLock.
+ * A native handle must never be freed while inference is running.
  */
 class LlamaVlmEngine {
 
+    private val nativeLock = Any()
+
     private var handle: Long = 0L
 
-    val isLoaded: Boolean get() = handle != 0L
+    val isLoaded: Boolean
+        get() = synchronized(nativeLock) {
+            handle != 0L
+        }
 
     /** Loads the base GGUF + mmproj projector. Returns true on success. */
     fun load(
@@ -20,31 +27,46 @@ class LlamaVlmEngine {
         nThreads: Int,
         nCtx: Int
     ): Boolean {
-        if (handle != 0L) return true
+        return synchronized(nativeLock) {
+            if (handle != 0L) {
+                return@synchronized true
+            }
 
-        val start = SystemClock.elapsedRealtime()
-        Log.i(TAG, "DIAG JNI_INIT_START threads=$nThreads nCtx=$nCtx")
-
-        ensureLibraryLoaded()
-
-        return try {
-            handle = nativeInit(modelPath, mmprojPath, nThreads, nCtx)
+            val start = SystemClock.elapsedRealtime()
 
             Log.i(
                 TAG,
-                "DIAG JNI_INIT_END success=${handle != 0L} " +
-                    "elapsed=${SystemClock.elapsedRealtime() - start}ms"
+                "DIAG JNI_INIT_START threads=$nThreads nCtx=$nCtx"
             )
 
-            handle != 0L
-        } catch (t: Throwable) {
-            Log.e(
-                TAG,
-                "DIAG JNI_INIT_FAILED elapsed=" +
-                    "${SystemClock.elapsedRealtime() - start}ms",
-                t
-            )
-            throw t
+            try {
+                ensureLibraryLoaded()
+
+                val newHandle = nativeInit(
+                    modelPath,
+                    mmprojPath,
+                    nThreads,
+                    nCtx
+                )
+
+                handle = newHandle
+
+                Log.i(
+                    TAG,
+                    "DIAG JNI_INIT_END success=${handle != 0L} " +
+                        "elapsed=${SystemClock.elapsedRealtime() - start}ms"
+                )
+
+                handle != 0L
+            } catch (t: Throwable) {
+                Log.e(
+                    TAG,
+                    "DIAG JNI_INIT_FAILED elapsed=" +
+                        "${SystemClock.elapsedRealtime() - start}ms",
+                    t
+                )
+                throw t
+            }
         }
     }
 
@@ -54,8 +76,6 @@ class LlamaVlmEngine {
         images: Array<ByteArray>,
         maxTokens: Int
     ): String {
-        check(handle != 0L) { "LlamaVlmEngine not loaded" }
-
         val start = SystemClock.elapsedRealtime()
 
         Log.i(
@@ -65,26 +85,27 @@ class LlamaVlmEngine {
                 "promptChars=${prompt.length}"
         )
 
-        return try {
-            val result = nativePredict(handle, prompt, images, maxTokens)
+        val result = synchronized(nativeLock) {
+            check(handle != 0L) {
+                "LlamaVlmEngine not loaded"
+            }
 
-            Log.i(
-                TAG,
-                "DIAG ENGINE_PREDICT_END " +
-                    "elapsed=${SystemClock.elapsedRealtime() - start}ms " +
-                    "outputChars=${result.length}"
+            nativePredict(
+                handle,
+                prompt,
+                images,
+                maxTokens
             )
-
-            result
-        } catch (t: Throwable) {
-            Log.e(
-                TAG,
-                "DIAG ENGINE_PREDICT_FAILED elapsed=" +
-                    "${SystemClock.elapsedRealtime() - start}ms",
-                t
-            )
-            throw t
         }
+
+        Log.i(
+            TAG,
+            "DIAG ENGINE_PREDICT_END " +
+                "elapsed=${SystemClock.elapsedRealtime() - start}ms " +
+                "outputChars=${result.length}"
+        )
+
+        return result
     }
 
     /** Result of a text-only latency benchmark. */
@@ -94,28 +115,64 @@ class LlamaVlmEngine {
         val tokens: Int
     ) {
         val tokensPerSec: Double
-            get() = if (interTokenMs > 0) 1000.0 / interTokenMs else 0.0
+            get() = if (interTokenMs > 0) {
+                1000.0 / interTokenMs
+            } else {
+                0.0
+            }
     }
 
-    fun benchmark(prompt: String, maxTokens: Int): BenchResult {
-        check(handle != 0L) { "LlamaVlmEngine not loaded" }
+    fun benchmark(
+        prompt: String,
+        maxTokens: Int
+    ): BenchResult {
+        val r = synchronized(nativeLock) {
+            check(handle != 0L) {
+                "LlamaVlmEngine not loaded"
+            }
 
-        val r = nativeBenchmark(handle, prompt, maxTokens)
-        val ttftMs = if (r.isNotEmpty()) r[0] / 1000.0 else 0.0
-        val nTok = if (r.size >= 3) r[2].toInt() else 0
+            nativeBenchmark(
+                handle,
+                prompt,
+                maxTokens
+            )
+        }
+
+        val ttftMs =
+            if (r.isNotEmpty()) r[0] / 1000.0 else 0.0
+
+        val nTok =
+            if (r.size >= 3) r[2].toInt() else 0
+
         val interTokenMs =
-            if (nTok > 1) (r[1] / 1000.0) / (nTok - 1) else 0.0
+            if (nTok > 1) {
+                (r[1] / 1000.0) / (nTok - 1)
+            } else {
+                0.0
+            }
 
-        return BenchResult(ttftMs, interTokenMs, nTok)
+        return BenchResult(
+            ttftMs,
+            interTokenMs,
+            nTok
+        )
     }
 
     /** Frees the native handle. Safe to call multiple times. */
     fun free() {
-        if (handle != 0L) {
+        synchronized(nativeLock) {
+            val oldHandle = handle
+
+            if (oldHandle == 0L) {
+                return@synchronized
+            }
+
             Log.i(TAG, "DIAG JNI_FREE_START")
 
-            nativeFree(handle)
+            // Prevent a second free if nativeFree returns exceptionally.
             handle = 0L
+
+            nativeFree(oldHandle)
 
             Log.i(TAG, "DIAG JNI_FREE_END")
         }
@@ -154,12 +211,19 @@ class LlamaVlmEngine {
 
             synchronized(this) {
                 if (!libraryLoaded) {
-                    Log.i(TAG, "DIAG NATIVE_LIBRARY_LOAD_START")
+                    Log.i(
+                        TAG,
+                        "DIAG NATIVE_LIBRARY_LOAD_START"
+                    )
 
                     System.loadLibrary("vlmjni")
+
                     libraryLoaded = true
 
-                    Log.i(TAG, "DIAG NATIVE_LIBRARY_LOAD_END")
+                    Log.i(
+                        TAG,
+                        "DIAG NATIVE_LIBRARY_LOAD_END"
+                    )
                 }
             }
         }
