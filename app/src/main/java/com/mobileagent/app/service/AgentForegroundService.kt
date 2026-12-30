@@ -1,3 +1,4 @@
+
 package com.mobileagent.app.service
 
 import android.app.Notification
@@ -21,6 +22,8 @@ import com.mobileagent.app.controller.ScreenCaptureManager
 import com.mobileagent.app.data.PreferencesManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class AgentForegroundService : Service() {
 
@@ -30,6 +33,7 @@ class AgentForegroundService : Service() {
         const val EXTRA_INSTRUCTION = "instruction"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
+
         private const val TAG = "AgentService"
 
         var currentLoop: AgentLoop? = null
@@ -37,16 +41,30 @@ class AgentForegroundService : Service() {
     }
 
     private val serviceScope =
-        CoroutineScope(Dispatchers.Main + SupervisorJob())
+        CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+
+    // Cleanup runs independently because serviceScope is cancelled at shutdown.
+    private val cleanupScope =
+        CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // Startup and cleanup must never manipulate resources concurrently.
+    private val lifecycleMutex = Mutex()
+
+    private val cleanupLock = Any()
+
+    @Volatile
+    private var stopping = false
+
+    @Volatile
+    private var cleanupComplete = false
+
+    private var startRequested = false
+    private var cleanupJob: Job? = null
 
     private var screenCaptureManager: ScreenCaptureManager? = null
     private var mediaProjection: MediaProjection? = null
     private var floatingWindow: FloatingWindowManager? = null
     private var localVlmClient: LocalVlmClient? = null
-
-    private var cleanupJob: Job? = null
-    @Volatile
-    private var cleanupComplete = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -56,151 +74,283 @@ class AgentForegroundService : Service() {
         startId: Int
     ): Int {
         when (intent?.action) {
-            ACTION_START -> {
-                if (cleanupJob?.isActive == true || cleanupComplete) {
-                    Log.w(TAG, "Ignoring ACTION_START during cleanup")
-                    return START_NOT_STICKY
-                }
-
-                Log.d(TAG, "ACTION_START received")
-
-                val instruction =
-                    intent.getStringExtra(EXTRA_INSTRUCTION)
-                        ?: return START_NOT_STICKY
-
-                val resultCode =
-                    intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-
-                @Suppress("DEPRECATION")
-                val resultData =
-                    intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-
-                Log.d(
-                    TAG,
-                    "instruction=$instruction, resultCode=$resultCode, resultData=$resultData"
-                )
-
-                if (resultData == null) {
-                    Log.e(TAG, "No MediaProjection result data")
-
-                    serviceScope.launch {
-                        AgentEventBus.post(
-                            StepResult(
-                                -1,
-                                "error",
-                                "MediaProjection not authorized"
-                            )
-                        )
-                        stopSelf()
-                    }
-
-                    return START_NOT_STICKY
-                }
-
-                try {
-                    if (
-                        Build.VERSION.SDK_INT >=
-                        Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-                    ) {
-                        startForeground(
-                            1,
-                            createNotification(),
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                        )
-                    } else {
-                        startForeground(1, createNotification())
-                    }
-
-                    val mpManager =
-                        getSystemService(MEDIA_PROJECTION_SERVICE)
-                                as MediaProjectionManager
-
-                    mediaProjection =
-                        mpManager.getMediaProjection(resultCode, resultData)
-
-                    Log.d(TAG, "MediaProjection initialized")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to initialize service", e)
-
-                    serviceScope.launch {
-                        AgentEventBus.post(
-                            StepResult(
-                                -1,
-                                "error",
-                                "Init failed: ${e.message}"
-                            )
-                        )
-                        stopSelf()
-                    }
-
-                    return START_NOT_STICKY
-                }
-
-                if (android.provider.Settings.canDrawOverlays(this)) {
-                    floatingWindow = FloatingWindowManager(this).apply {
-                        onDismissRequest = {
-                            serviceScope.launch {
-                                beginCleanup()
-                            }
-                        }
-                    }
-
-                    floatingWindow?.show()
-                }
-
-                serviceScope.launch {
-                    try {
-                        delay(3000)
-
-                        currentCoroutineContext().ensureActive()
-
-                        if (cleanupJob?.isActive != true) {
-                            startAgentLoop(instruction)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Delayed agent start failed", e)
-                        beginCleanup()
-                    }
-                }
-            }
+            ACTION_START -> handleStart(intent)
 
             ACTION_STOP -> {
                 Log.i(TAG, "ACTION_STOP received")
-
-                serviceScope.launch {
-                    beginCleanup()
-                }
+                beginCleanup()
             }
         }
 
         return START_NOT_STICKY
     }
 
+    private fun handleStart(intent: Intent) {
+        synchronized(cleanupLock) {
+            if (stopping || cleanupComplete || startRequested) {
+                Log.w(TAG, "Ignoring duplicate or late ACTION_START")
+                return
+            }
+            startRequested = true
+        }
+
+        val instruction =
+            intent.getStringExtra(EXTRA_INSTRUCTION)
+
+        if (instruction.isNullOrBlank()) {
+            reportErrorAndCleanup("Missing agent instruction")
+            return
+        }
+
+        val resultCode =
+            intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+
+        @Suppress("DEPRECATION")
+        val resultData =
+            intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+
+        if (resultData == null) {
+            reportErrorAndCleanup("MediaProjection not authorized")
+            return
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    1,
+                    createNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(1, createNotification())
+            }
+
+            val manager =
+                getSystemService(MEDIA_PROJECTION_SERVICE)
+                    as MediaProjectionManager
+
+            mediaProjection =
+                manager.getMediaProjection(resultCode, resultData)
+
+            Log.i(TAG, "DIAG MEDIA_PROJECTION_INITIALIZED")
+
+            if (android.provider.Settings.canDrawOverlays(this)) {
+                floatingWindow = FloatingWindowManager(this).apply {
+                    onDismissRequest = {
+                        beginCleanup()
+                    }
+                }
+
+                floatingWindow?.show()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Service initialization failed", e)
+            reportErrorAndCleanup("Init failed: ${e.message}")
+            return
+        }
+
+        serviceScope.launch {
+            try {
+                delay(3000)
+                currentCoroutineContext().ensureActive()
+
+                lifecycleMutex.withLock {
+                    if (stopping || cleanupComplete) {
+                        return@withLock
+                    }
+
+                    startAgentLoop(instruction)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Agent startup failed", e)
+                reportErrorAndCleanup("Error: ${e.message}")
+            }
+        }
+    }
+
     /**
-     * All normal shutdown paths go through this method.
-     *
-     * The agent loop must finish before the local native model is freed.
+     * Starts the agent while lifecycleMutex is held.
+     * This method must not call beginCleanup() itself.
      */
-    private suspend fun beginCleanup() {
-        if (cleanupComplete) {
-            stopSelf()
-            return
+    private suspend fun startAgentLoop(instruction: String) {
+        currentCoroutineContext().ensureActive()
+
+        Log.i(TAG, "DIAG AGENT_INITIALIZATION_START")
+
+        val projection = mediaProjection
+            ?: error("MediaProjection not available")
+
+        val captureManager = ScreenCaptureManager(this)
+        captureManager.initialize(projection)
+        screenCaptureManager = captureManager
+
+        currentCoroutineContext().ensureActive()
+
+        val prefs = PreferencesManager(this)
+        val settings = prefs.settingsFlow.first()
+
+        currentCoroutineContext().ensureActive()
+
+        val apiConfig = ApiConfig(
+            provider = settings.provider,
+            endpoint = settings.endpoint,
+            apiKey = settings.apiKey,
+            model = settings.model,
+            coordType = settings.coordType,
+            maxSteps = settings.maxSteps,
+            enableNotetaker = settings.enableNotetaker,
+            agentMode = settings.agentMode,
+            localModelId = settings.localModelId
+        )
+
+        val configError = when (apiConfig.provider) {
+            "local" -> {
+                if (!com.mobileagent.app.data.ModelDownloadManager
+                        .isReady(this, apiConfig.localModelId)
+                ) {
+                    "请先在设置中下载所选模型 / Download the selected model in Settings."
+                } else {
+                    null
+                }
+            }
+
+            else -> {
+                if (
+                    apiConfig.endpoint.isBlank() ||
+                    apiConfig.apiKey.isBlank()
+                ) {
+                    "API not configured. Go to Settings."
+                } else {
+                    null
+                }
+            }
         }
 
-        if (cleanupJob?.isActive == true) {
-            Log.i(TAG, "Cleanup already running")
-            return
+        if (configError != null) {
+            throw IllegalStateException(configError)
         }
 
-        cleanupJob = serviceScope.launch {
-            Log.i(TAG, "DIAG SERVICE_CLEANUP_START")
+        currentCoroutineContext().ensureActive()
 
+        val apiClient: VlmApiClient = when (apiConfig.provider) {
+            "anthropic" -> AnthropicClient(apiConfig)
+
+            "local" -> {
+                LocalVlmClient(
+                    apiConfig,
+                    applicationContext
+                ).also {
+                    localVlmClient = it
+                }
+            }
+
+            else -> OpenAiCompatibleClient(apiConfig)
+        }
+
+        currentCoroutineContext().ensureActive()
+
+        val controller =
+            AccessibilityController(this, captureManager)
+
+        if (!AgentAccessibilityService.isRunning()) {
+            throw IllegalStateException(
+                "Accessibility Service not enabled. Go to Permissions."
+            )
+        }
+
+        val loop = AgentLoop(
+            controller,
+            apiClient,
+            apiConfig
+        )
+
+        currentLoop = loop
+
+        serviceScope.launch {
+            loop.stepResults.collect { result ->
+                AgentEventBus.post(result)
+
+                floatingWindow?.update(
+                    result.step,
+                    result.phase,
+                    result.message
+                )
+            }
+        }
+
+        currentCoroutineContext().ensureActive()
+
+        Log.i(TAG, "DIAG AGENT_LOOP_START")
+
+        loop.start(instruction, serviceScope)
+
+        Log.i(TAG, "DIAG AGENT_INITIALIZATION_COMPLETE")
+    }
+
+    /**
+     * Reports an error before requesting cleanup.
+     */
+    private fun reportErrorAndCleanup(message: String) {
+        serviceScope.launch {
+            try {
+                AgentEventBus.post(
+                    StepResult(
+                        -1,
+                        "error",
+                        message
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to post error event", e)
+            } finally {
+                beginCleanup()
+            }
+        }
+    }
+
+    /**
+     * Idempotent shutdown entry point.
+     *
+     * The independent cleanupScope survives cancellation of serviceScope.
+     */
+    private fun beginCleanup() {
+        synchronized(cleanupLock) {
+            if (cleanupComplete) {
+                stopSelf()
+                return
+            }
+
+            if (cleanupJob?.isActive == true) {
+                Log.i(TAG, "Cleanup already running")
+                return
+            }
+
+            stopping = true
+
+            // Cancels startup, event collection and the AgentLoop child job.
+            serviceScope.cancel()
+
+            cleanupJob = cleanupScope.launch {
+                performCleanup()
+            }
+        }
+    }
+
+    /**
+     * Resource destruction is serialized against startup.
+     */
+    private suspend fun performCleanup() {
+        Log.i(TAG, "DIAG SERVICE_CLEANUP_START")
+
+        lifecycleMutex.withLock {
             val loop = currentLoop
 
+            // 1. Wait until AgentLoop has fully exited.
             try {
-                // 1. Cancel the agent loop and wait for its coroutine.
                 if (loop != null) {
                     Log.i(TAG, "DIAG LOOP_STOP_AND_JOIN_START")
 
@@ -208,17 +358,17 @@ class AgentForegroundService : Service() {
 
                     Log.i(TAG, "DIAG LOOP_STOP_AND_JOIN_END")
                 }
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Error while stopping agent loop", e)
+                Log.e(TAG, "Error stopping agent loop", e)
             } finally {
-                if (currentLoop === loop) {
-                    currentLoop = null
+                synchronized(AgentForegroundService::class.java) {
+                    if (currentLoop === loop) {
+                        currentLoop = null
+                    }
                 }
             }
 
-            // 2. Only now is it safe to close the local VLM client.
+            // 2. Only free the native engine after the loop has exited.
             try {
                 Log.i(TAG, "DIAG LOCAL_VLM_CLOSE_START")
 
@@ -230,191 +380,50 @@ class AgentForegroundService : Service() {
                 Log.e(TAG, "Error closing local VLM client", e)
             }
 
-            // 3. Release screen capture resources after the loop has stopped.
-            try {
-                screenCaptureManager?.release()
-            } catch (e: Exception) {
-                Log.e(TAG, "Error releasing screen capture", e)
-            } finally {
-                screenCaptureManager = null
-            }
+            // 3. Release screen capture resources.
+            // ScreenCaptureManager.release() also stops its MediaProjection.
+            val capture = screenCaptureManager
+            screenCaptureManager = null
 
             try {
-                mediaProjection?.stop()
+                if (capture != null) {
+                    capture.release()
+                } else {
+                    mediaProjection?.stop()
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "Error stopping MediaProjection", e)
+                Log.e(TAG, "Error releasing screen capture", e)
             } finally {
                 mediaProjection = null
             }
 
+            // 4. Dismiss floating window on the main thread.
             try {
                 val window = floatingWindow
                 floatingWindow = null
-                window?.dismiss()
+
+                withContext(Dispatchers.Main.immediate) {
+                    window?.dismiss()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error dismissing floating window", e)
             }
+        }
 
-            stopForeground(STOP_FOREGROUND_REMOVE)
+        withContext(Dispatchers.Main.immediate) {
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error stopping foreground", e)
+            }
 
-            cleanupComplete = true
+            synchronized(cleanupLock) {
+                cleanupComplete = true
+            }
 
             Log.i(TAG, "DIAG SERVICE_CLEANUP_COMPLETE")
 
             stopSelf()
-        }
-    }
-
-    private suspend fun startAgentLoop(instruction: String) {
-        try {
-            Log.d(TAG, "startAgentLoop: instruction=$instruction")
-
-            val projection = mediaProjection
-
-            if (projection == null) {
-                Log.e(TAG, "MediaProjection is null")
-
-                AgentEventBus.post(
-                    StepResult(
-                        -1,
-                        "error",
-                        "MediaProjection not available"
-                    )
-                )
-
-                beginCleanup()
-                return
-            }
-
-            screenCaptureManager =
-                ScreenCaptureManager(this).also {
-                    it.initialize(projection)
-                }
-
-            val prefs = PreferencesManager(this)
-            val settings = prefs.settingsFlow.first()
-
-            currentCoroutineContext().ensureActive()
-
-            val apiConfig = ApiConfig(
-                provider = settings.provider,
-                endpoint = settings.endpoint,
-                apiKey = settings.apiKey,
-                model = settings.model,
-                coordType = settings.coordType,
-                maxSteps = settings.maxSteps,
-                enableNotetaker = settings.enableNotetaker,
-                agentMode = settings.agentMode,
-                localModelId = settings.localModelId
-            )
-
-            val configError = when (apiConfig.provider) {
-                "local" -> {
-                    if (
-                        !com.mobileagent.app.data.ModelDownloadManager
-                            .isReady(this, apiConfig.localModelId)
-                    ) {
-                        "请先在设置中下载所选模型 / Download the selected model in Settings."
-                    } else {
-                        null
-                    }
-                }
-
-                else -> {
-                    if (
-                        apiConfig.endpoint.isBlank() ||
-                        apiConfig.apiKey.isBlank()
-                    ) {
-                        "API not configured. Go to Settings."
-                    } else {
-                        null
-                    }
-                }
-            }
-
-            if (configError != null) {
-                AgentEventBus.post(
-                    StepResult(-1, "error", configError)
-                )
-                beginCleanup()
-                return
-            }
-
-            val apiClient: VlmApiClient = when (apiConfig.provider) {
-                "anthropic" -> AnthropicClient(apiConfig)
-
-                "local" -> LocalVlmClient(
-                    apiConfig,
-                    applicationContext
-                ).also {
-                    localVlmClient = it
-                }
-
-                else -> OpenAiCompatibleClient(apiConfig)
-            }
-
-            currentCoroutineContext().ensureActive()
-
-            val captureManager = screenCaptureManager
-                ?: error("ScreenCaptureManager unavailable")
-
-            val controller =
-                AccessibilityController(this, captureManager)
-
-            if (!AgentAccessibilityService.isRunning()) {
-                AgentEventBus.post(
-                    StepResult(
-                        -1,
-                        "error",
-                        "Accessibility Service not enabled. Go to Permissions."
-                    )
-                )
-
-                beginCleanup()
-                return
-            }
-
-            val loop = AgentLoop(
-                controller,
-                apiClient,
-                apiConfig
-            )
-
-            currentLoop = loop
-
-            serviceScope.launch {
-                loop.stepResults.collect { result ->
-                    AgentEventBus.post(result)
-
-                    floatingWindow?.update(
-                        result.step,
-                        result.phase,
-                        result.message
-                    )
-
-                    // Do not clear currentLoop here.
-                    // Cleanup needs its reference to call stopAndJoin().
-                }
-            }
-
-            Log.i(TAG, "DIAG AGENT_LOOP_START")
-
-            loop.start(instruction, serviceScope)
-
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start agent loop", e)
-
-            AgentEventBus.post(
-                StepResult(
-                    -1,
-                    "error",
-                    "Error: ${e.message}"
-                )
-            )
-
-            beginCleanup()
         }
     }
 
@@ -433,57 +442,13 @@ class AgentForegroundService : Service() {
     override fun onDestroy() {
         Log.i(TAG, "DIAG SERVICE_ON_DESTROY")
 
-        if (cleanupComplete) {
-            serviceScope.cancel()
-        } else {
-            // Unexpected destruction: do not free the native engine
-            // while the agent loop may still be inside JNI inference.
-            val loop = currentLoop
-            val client = localVlmClient
-            val capture = screenCaptureManager
-            val projection = mediaProjection
-            val window = floatingWindow
-
-            currentLoop = null
-            localVlmClient = null
-            screenCaptureManager = null
-            mediaProjection = null
-            floatingWindow = null
-
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                try {
-                    loop?.stopAndJoin()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Emergency loop shutdown failed", e)
-                }
-
-                try {
-                    client?.close()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Emergency VLM cleanup failed", e)
-                }
-
-                try {
-                    capture?.release()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Emergency capture cleanup failed", e)
-                }
-
-                try {
-                    projection?.stop()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Emergency projection cleanup failed", e)
-                }
-
-                try {
-                    window?.dismiss()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Emergency window cleanup failed", e)
-                }
-            }
-
-            serviceScope.cancel()
+        // Best-effort fallback. Android may terminate the process before
+        // asynchronous cleanup finishes, so normal shutdown should use ACTION_STOP.
+        if (!cleanupComplete) {
+            beginCleanup()
         }
+
+        serviceScope.cancel()
 
         super.onDestroy()
     }
