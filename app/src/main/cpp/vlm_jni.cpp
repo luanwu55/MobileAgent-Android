@@ -12,6 +12,11 @@
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "chat.h"
+
+#include <exception>
+#include <memory>
+#include <utility>
 
 #define LOG_TAG "vlmjni"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
