@@ -328,14 +328,23 @@ class AgentLoop(
 
                 if (needsManager) {
                     currentCoroutineContext().ensureActive()
+val managerPrompt = buildString {
+    append(manager.getPrompt(infoPool))
+    appendLine()
 
-                    val managerPrompt =
-                        manager.getPrompt(infoPool) +
-                            if (elementListText.isNotBlank()) {
-                                "\n\n$elementListText"
-                            } else {
-                                ""
-                            }
+    if (elementListText.isNotBlank()) {
+        appendLine("CURRENT SCREEN UI ELEMENTS:")
+        appendLine(elementListText)
+        appendLine()
+    }
+
+    appendLine("OUTPUT FORMAT:")
+    appendLine("Return exactly these two sections.")
+    appendLine("The Thought section must contain your actual screen analysis or response in Simplified Chinese.")
+    appendLine("The Plan section must contain the action plan in Simplified Chinese, or exactly Finished when no action is needed.")
+    appendLine()
+    appendLine("### Thought ###")
+}
 
                     val managerResponse = callApi(
                         step,
@@ -405,19 +414,33 @@ class AgentLoop(
                 }
 
                 currentCoroutineContext().ensureActive()
+val executorPrompt = buildString {
+    append(executor.getPrompt(infoPool))
+    appendLine()
 
-                val executorPrompt =
-                    executor.getPrompt(infoPool) +
-                        if (elementListText.isNotBlank()) {
-                            "\n\n$elementListText\n\n" +
-                                "IMPORTANT: The coordinates in the element list above are the ACTUAL screen coordinates. " +
-                                "Use the center(x, y) values directly in your action. " +
-                                "These are more accurate than estimating from the image. " +
-                                "For example, if element [3] shows center(540, 1200), " +
-                                "use {\"action\": \"click\", \"coordinate\": [540, 1200]}."
-                        } else {
-                            ""
-                        }
+    if (elementListText.isNotBlank()) {
+        appendLine("CURRENT SCREEN UI ELEMENTS:")
+        appendLine(elementListText)
+        appendLine()
+        appendLine("IMPORTANT: The coordinates in the element list above are the ACTUAL screen coordinates.")
+        appendLine("Use the center(x, y) values directly in your action.")
+        appendLine("These are more accurate than estimating from the image.")
+        appendLine("For example, if element [3] shows center(540, 1200), use {\"action\": \"click\", \"coordinate\": [540, 1200]}.")
+        appendLine()
+    }
+
+    appendLine("OUTPUT FORMAT:")
+    appendLine("Return exactly these three sections. Keep the section headings exactly as written.")
+    appendLine()
+    appendLine("### Thought ###")
+    appendLine("用简体中文简要说明下一步操作及原因。")
+    appendLine()
+    appendLine("### Action ###")
+    appendLine("只输出一个 JSON 动作对象，保留规定的 JSON 字段名，不要添加 Markdown 代码块。")
+    appendLine()
+    appendLine("### Description ###")
+    appendLine("用简体中文简要描述动作本身，不要描述预期结果。")
+}
 
                 val executorResponse = callApi(
                     step,
