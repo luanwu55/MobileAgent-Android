@@ -798,7 +798,13 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeBenchmark(
 
             setSingleTokenBatch(batch, token, nPast);
             const int32_t decodeRc = llama_decode(vlm->lctx, batch.value);
-            if (decodeRc != 0) break;
+                        if (decodeRc != 0) {
+                LOGE("DIAG JNI_BENCHMARK_DECODE_FAILED generated=%lld rc=%d",
+                     static_cast<long long>(generated), decodeRc);
+                throw std::runtime_error(
+                        "benchmark llama_decode failed, rc=" +
+                        std::to_string(decodeRc));
+            }
             ++nPast;
             ++generated;
         }
