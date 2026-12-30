@@ -14,6 +14,9 @@ class Executor : BaseAgent {
         appendLine("3. NEVER press Home merely because MobileAgent is visible.")
         appendLine("4. Only navigate away from the current screen when the user's task actually requires it.")
         appendLine("5. Do not perform actions that are not required by the current subgoal.")
+        appendLine("6. You MUST write Thought and Description entirely in Simplified Chinese.")
+        appendLine("7. All explanations and action descriptions must use Simplified Chinese.")
+        appendLine("8. Preserve original English text only when quoting text actually visible on the screen.")
         appendLine()
 
         appendLine("Current plan:")
@@ -62,8 +65,6 @@ class Executor : BaseAgent {
         appendLine()
         appendLine("Based on the current screenshot and the current subgoal, decide the next action to take.")
         appendLine("Do NOT repeat previously failed actions. Try a different approach if the same action failed before.")
-        appendLine()
-        appendLine(PromptConstants.EXECUTOR_OUTPUT_FORMAT)
     }
 
     override fun parseResponse(response: String, infoPool: InfoPool) {
