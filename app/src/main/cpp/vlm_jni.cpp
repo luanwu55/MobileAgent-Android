@@ -704,14 +704,7 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
                         "llama_decode failed during prediction, rc=" +
                         std::to_string(decodeRc));
             }
-    endReason = "decode_error";
-    diag.errorf("DIAG CPP_DECODE_FAILED generated=%d sampled=%d rc=%d elapsed_ms=%lld",
-                generated, sampled, decodeRc, decodeMs);
-    throw std::runtime_error(
-            "llama_decode failed during prediction, rc=" +
-            std::to_string(decodeRc));
-}
-
+    
             ++nPast;
             ++generated;
             if (generated % 64 == 0) {
