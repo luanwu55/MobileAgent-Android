@@ -1,4 +1,3 @@
-
 package com.mobileagent.app.api
 
 import android.content.Context
@@ -114,15 +113,13 @@ class LocalVlmClient(
                 }
             }
 
-            // Private internal app storage.
             writeToDirectory(
                 "internal",
                 File(appContext.filesDir, "diagnostics")
             )
 
-            // App-specific external storage.
-            // Normally visible through Android/data/<package>/files/.
-            val externalDir = appContext.getExternalFilesDir("diagnostics")
+            val externalDir =
+                appContext.getExternalFilesDir("diagnostics")
 
             if (externalDir != null) {
                 writeToDirectory("external", externalDir)
@@ -196,6 +193,26 @@ class LocalVlmClient(
         return ready
     }
 
+    /**
+     * Flush native diagnostic messages after JNI returns.
+     *
+     * Native callbacks only append to this in-memory list.
+     * File I/O is performed after inference, not during token generation.
+     */
+    private fun flushNativeDiagnostics(messages: List<String>) {
+        for (message in messages) {
+            try {
+                diag(message)
+            } catch (t: Throwable) {
+                Log.e(
+                    TAG,
+                    "DIAG NATIVE_DIAGNOSTIC_FLUSH_FAILED",
+                    t
+                )
+            }
+        }
+    }
+
     override suspend fun predictWithImages(
         systemPrompt: String?,
         textPrompt: String,
@@ -265,8 +282,32 @@ class LocalVlmClient(
 
                 val predictStart = SystemClock.elapsedRealtime()
 
-                // The mutex remains held for the entire synchronous JNI call.
-                val out = engine.predict(prompt, jpegs, MAX_TOKENS)
+                // Buffer native messages in memory.
+                // Do not write diagnostic files from the JNI callback.
+                val nativeDiagnostics = ArrayList<String>()
+
+                val out = try {
+                    engine.predict(
+                        prompt,
+                        jpegs,
+                        MAX_TOKENS
+                    ) { message ->
+                        synchronized(nativeDiagnostics) {
+                            if (
+                                nativeDiagnostics.size <
+                                MAX_NATIVE_DIAGNOSTIC_MESSAGES
+                            ) {
+                                nativeDiagnostics.add(message)
+                            }
+                        }
+                    }
+                } finally {
+                    val messages = synchronized(nativeDiagnostics) {
+                        nativeDiagnostics.toList()
+                    }
+
+                    flushNativeDiagnostics(messages)
+                }
 
                 diag(
                     "DIAG JNI_PREDICT_END elapsed=" +
@@ -306,8 +347,7 @@ class LocalVlmClient(
      * Synchronous compatibility wrapper.
      *
      * Waits for any active prediction to release the mutex before freeing
-     * the native engine. The service lifecycle will be converted to
-     * suspend-based cleanup in the next step.
+     * the native engine.
      */
     fun close() {
         runBlocking {
@@ -361,6 +401,8 @@ class LocalVlmClient(
         private const val MAX_TOKENS = 1024
         private const val JPEG_QUALITY = 85
         private const val LOG_FILE_NAME = "local-vlm.log"
+
+        private const val MAX_NATIVE_DIAGNOSTIC_MESSAGES = 512
 
         private val fileLock = Any()
     }
