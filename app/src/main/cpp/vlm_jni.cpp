@@ -1,19 +1,13 @@
-
 // JNI bridge: on-device vision-language inference via llama.cpp + libmtmd.
-//
-// Exposes nativeInit, nativePredict, nativeBenchmark and nativeFree.
-//
-// The handle owns a cached { llama_model, llama_context, mtmd_context }.
-// Model and projector loading happens once and is reused across calls.
-// Each predict clears the KV cache so calls are stateless.
-//
-// NOTE: Verify libmtmd APIs against the checked-out headers if compilation fails.
 
 #include <jni.h>
 #include <android/log.h>
+
 #include <chrono>
 #include <string>
 #include <vector>
+#include <cstdio>
+#include <cstdarg>
 
 #include "llama.h"
 #include "mtmd.h"
@@ -22,6 +16,121 @@
 #define LOG_TAG "vlmjni"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+using NativeClock = std::chrono::steady_clock;
+
+static long long elapsedMs(NativeClock::time_point start) {
+    return (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
+            NativeClock::now() - start).count();
+}
+
+/**
+ * JNI diagnostic callback.
+ *
+ * The callback is invoked only at major stages and periodically during
+ * generation. Kotlin buffers messages in memory; no file I/O occurs here.
+ */
+struct NativeDiag {
+    JNIEnv * env = nullptr;
+    jobject callback = nullptr;
+    jclass callbackClass = nullptr;
+    jmethodID method = nullptr;
+    bool enabled = false;
+
+    NativeDiag(JNIEnv * e, jobject cb) : env(e), callback(cb) {
+        if (!env || !callback) return;
+
+        callbackClass = env->GetObjectClass(callback);
+        if (!callbackClass) {
+            clearException();
+            return;
+        }
+
+        method = env->GetMethodID(
+                callbackClass,
+                "onDiagnostic",
+                "(Ljava/lang/String;)V");
+
+        if (!method) {
+            clearException();
+            return;
+        }
+
+        enabled = true;
+    }
+
+    void clearException() {
+        if (env && env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+
+    void emit(const char * message) {
+        LOGI("%s", message);
+
+        if (!enabled) return;
+
+        jstring value = env->NewStringUTF(message);
+        if (!value) {
+            clearException();
+            enabled = false;
+            return;
+        }
+
+        env->CallVoidMethod(callback, method, value);
+        env->DeleteLocalRef(value);
+
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            enabled = false;
+        }
+    }
+
+    void emitf(const char * format, ...) {
+        char buffer[768];
+
+        va_list args;
+        va_start(args, format);
+        vsnprintf(buffer, sizeof(buffer), format, args);
+        va_end(args);
+
+        emit(buffer);
+    }
+
+    void errorf(const char * format, ...) {
+        char buffer[768];
+
+        va_list args;
+        va_start(args, format);
+        vsnprintf(buffer, sizeof(buffer), format, args);
+        va_end(args);
+
+        LOGE("%s", buffer);
+
+        if (!enabled) return;
+
+        jstring value = env->NewStringUTF(buffer);
+        if (!value) {
+            clearException();
+            enabled = false;
+            return;
+        }
+
+        env->CallVoidMethod(callback, method, value);
+        env->DeleteLocalRef(value);
+
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            enabled = false;
+        }
+    }
+
+    ~NativeDiag() {
+        if (env && callbackClass) {
+            env->DeleteLocalRef(callbackClass);
+        }
+    }
+};
 
 struct VlmContext {
     llama_model * model = nullptr;
@@ -107,54 +216,65 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeInit(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
         JNIEnv * env, jobject /*thiz*/,
-        jlong handle, jstring jPrompt, jobjectArray jImages, jint maxTokens) {
+        jlong handle,
+        jstring jPrompt,
+        jobjectArray jImages,
+        jint maxTokens,
+        jobject diagnosticCallback) {
 
-    using clock = std::chrono::steady_clock;
-    const auto tStart = clock::now();
-
-    auto elapsed = [](clock::time_point t) -> long long {
-        return (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
-                clock::now() - t).count();
-    };
+    const auto tStart = NativeClock::now();
+    NativeDiag diag(env, diagnosticCallback);
 
     auto * vlm = reinterpret_cast<VlmContext *>(handle);
+
     if (!vlm) {
-        LOGE("DIAG CPP_INVALID_HANDLE");
+        diag.errorf("DIAG CPP_INVALID_HANDLE");
         return env->NewStringUTF("");
     }
 
     const int nImg = jImages ? env->GetArrayLength(jImages) : 0;
-    LOGI("DIAG CPP_PREDICT_START images=%d maxTokens=%d",
-         nImg, (int) maxTokens);
+
+    diag.emitf(
+            "DIAG CPP_PREDICT_START images=%d maxTokens=%d",
+            nImg, (int) maxTokens);
 
     // 1. Clear KV cache.
-    auto t = clock::now();
-    LOGI("DIAG CPP_KV_CLEAR_START");
-    llama_memory_clear(llama_get_memory(vlm->lctx), true);
-    LOGI("DIAG CPP_KV_CLEAR_END elapsed_ms=%lld", elapsed(t));
+    auto t = NativeClock::now();
+    diag.emit("DIAG CPP_KV_CLEAR_START");
 
+    llama_memory_clear(llama_get_memory(vlm->lctx), true);
+
+    diag.emitf(
+            "DIAG CPP_KV_CLEAR_END elapsed_ms=%lld",
+            elapsedMs(t));
+
+    // 2. Read prompt.
     const char * promptC = env->GetStringUTFChars(jPrompt, nullptr);
+
     if (!promptC) {
-        LOGE("DIAG CPP_PROMPT_STRING_FAILED");
+        diag.errorf("DIAG CPP_PROMPT_STRING_FAILED");
         return env->NewStringUTF("");
     }
 
     std::string prompt(promptC);
     env->ReleaseStringUTFChars(jPrompt, promptC);
 
-    LOGI("DIAG CPP_PROMPT_READY chars=%d", (int) prompt.size());
+    diag.emitf(
+            "DIAG CPP_PROMPT_READY chars=%d",
+            (int) prompt.size());
 
-    // 2. Decode images.
+    // 3. Decode images.
     std::vector<mtmd_bitmap *> bitmaps;
     int decodedImages = 0;
 
-    t = clock::now();
-    LOGI("DIAG CPP_IMAGE_DECODE_START count=%d", nImg);
+    t = NativeClock::now();
+    diag.emitf("DIAG CPP_IMAGE_DECODE_START count=%d", nImg);
 
     for (int i = 0; i < nImg; i++) {
         auto arr = (jbyteArray) env->GetObjectArrayElement(jImages, i);
+
         if (!arr) {
-            LOGE("DIAG CPP_IMAGE_NULL index=%d", i);
+            diag.errorf("DIAG CPP_IMAGE_NULL index=%d", i);
             continue;
         }
 
@@ -162,19 +282,28 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
         jbyte * buf = env->GetByteArrayElements(arr, nullptr);
 
         if (!buf || len <= 0) {
-            LOGE("DIAG CPP_IMAGE_BUFFER_INVALID index=%d bytes=%d",
-                 i, (int) len);
-            if (buf) env->ReleaseByteArrayElements(arr, buf, JNI_ABORT);
+            diag.errorf(
+                    "DIAG CPP_IMAGE_BUFFER_INVALID index=%d bytes=%d",
+                    i, (int) len);
+
+            if (buf) {
+                env->ReleaseByteArrayElements(arr, buf, JNI_ABORT);
+            }
+
             env->DeleteLocalRef(arr);
             continue;
         }
 
-        auto tImage = clock::now();
-        LOGI("DIAG CPP_IMAGE_DECODE_ONE_START index=%d bytes=%d",
-             i, (int) len);
+        auto tImage = NativeClock::now();
+
+        diag.emitf(
+                "DIAG CPP_IMAGE_DECODE_ONE_START index=%d bytes=%d",
+                i, (int) len);
 
         mtmd_bitmap * bmp = mtmd_helper_bitmap_init_from_buf(
-                vlm->mctx, (const unsigned char *) buf, (size_t) len);
+                vlm->mctx,
+                (const unsigned char *) buf,
+                (size_t) len);
 
         env->ReleaseByteArrayElements(arr, buf, JNI_ABORT);
         env->DeleteLocalRef(arr);
@@ -182,18 +311,22 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
         if (bmp) {
             bitmaps.push_back(bmp);
             decodedImages++;
-            LOGI("DIAG CPP_IMAGE_DECODE_ONE_END index=%d success=1 elapsed_ms=%lld",
-                 i, elapsed(tImage));
+
+            diag.emitf(
+                    "DIAG CPP_IMAGE_DECODE_ONE_END index=%d success=1 elapsed_ms=%lld",
+                    i, elapsedMs(tImage));
         } else {
-            LOGE("DIAG CPP_IMAGE_DECODE_ONE_END index=%d success=0 elapsed_ms=%lld",
-                 i, elapsed(tImage));
+            diag.errorf(
+                    "DIAG CPP_IMAGE_DECODE_ONE_END index=%d success=0 elapsed_ms=%lld",
+                    i, elapsedMs(tImage));
         }
     }
 
-    LOGI("DIAG CPP_IMAGE_DECODE_END decoded=%d total=%d elapsed_ms=%lld",
-         decodedImages, nImg, elapsed(t));
+    diag.emitf(
+            "DIAG CPP_IMAGE_DECODE_END decoded=%d total=%d elapsed_ms=%lld",
+            decodedImages, nImg, elapsedMs(t));
 
-    // 3. Ensure one media marker per image.
+    // 4. Ensure one media marker per decoded image.
     const std::string marker = mtmd_default_marker();
     size_t markerCount = 0;
 
@@ -203,18 +336,21 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
         markerCount++;
     }
 
-    LOGI("DIAG CPP_MEDIA_MARKERS prompt=%d images=%d",
-         (int) markerCount, decodedImages);
+    diag.emitf(
+            "DIAG CPP_MEDIA_MARKERS prompt=%d images=%d",
+            (int) markerCount, decodedImages);
 
     if (markerCount < bitmaps.size()) {
         std::string prefix;
+
         for (size_t i = markerCount; i < bitmaps.size(); i++) {
             prefix += marker + "\n";
         }
+
         prompt = prefix + prompt;
     }
 
-    // 4. Tokenize visual + text input.
+    // 5. Tokenize visual + text input.
     mtmd_input_text text;
     text.text = prompt.c_str();
     text.add_special = true;
@@ -222,94 +358,161 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
 
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
 
-    t = clock::now();
-    LOGI("DIAG CPP_TOKENIZE_START images=%d prompt_chars=%d",
-         decodedImages, (int) prompt.size());
+    if (!chunks) {
+        diag.errorf("DIAG CPP_CHUNKS_INIT_FAILED");
+
+        for (auto * b : bitmaps) {
+            mtmd_bitmap_free(b);
+        }
+
+        return env->NewStringUTF("");
+    }
+
+    t = NativeClock::now();
+
+    diag.emitf(
+            "DIAG CPP_TOKENIZE_START images=%d prompt_chars=%d",
+            decodedImages, (int) prompt.size());
 
     int32_t rc = mtmd_tokenize(
-            vlm->mctx, chunks, &text,
-            (const mtmd_bitmap **) bitmaps.data(), bitmaps.size());
+            vlm->mctx,
+            chunks,
+            &text,
+            (const mtmd_bitmap **) bitmaps.data(),
+            bitmaps.size());
 
-    LOGI("DIAG CPP_TOKENIZE_END rc=%d elapsed_ms=%lld",
-         rc, elapsed(t));
+    diag.emitf(
+            "DIAG CPP_TOKENIZE_END rc=%d elapsed_ms=%lld",
+            rc, elapsedMs(t));
 
     if (rc != 0) {
-        LOGE("DIAG CPP_TOKENIZE_FAILED rc=%d", rc);
+        diag.errorf("DIAG CPP_TOKENIZE_FAILED rc=%d", rc);
+
         mtmd_input_chunks_free(chunks);
-        for (auto * b : bitmaps) mtmd_bitmap_free(b);
+
+        for (auto * b : bitmaps) {
+            mtmd_bitmap_free(b);
+        }
+
+        diag.emitf(
+                "DIAG CPP_PREDICT_END reason=tokenize_error total_elapsed_ms=%lld",
+                elapsedMs(tStart));
+
         return env->NewStringUTF("");
     }
 
-    // 5. Visual + text prefill.
+    // 6. Visual + text prefill.
     llama_pos n_past = 0;
 
-    t = clock::now();
-    LOGI("DIAG CPP_PREFILL_START");
+    t = NativeClock::now();
+    diag.emit("DIAG CPP_PREFILL_START");
 
     int32_t ev = mtmd_helper_eval_chunks(
-            vlm->mctx, vlm->lctx, chunks,
-            /*n_past*/ 0, /*seq_id*/ 0,
-            /*n_batch*/ 512, /*logits_last*/ true,
+            vlm->mctx,
+            vlm->lctx,
+            chunks,
+            /*n_past*/ 0,
+            /*seq_id*/ 0,
+            /*n_batch*/ 512,
+            /*logits_last*/ true,
             &n_past);
 
-    LOGI("DIAG CPP_PREFILL_END rc=%d n_past=%d elapsed_ms=%lld",
-         ev, (int) n_past, elapsed(t));
+    diag.emitf(
+            "DIAG CPP_PREFILL_END rc=%d n_past=%d elapsed_ms=%lld",
+            ev, (int) n_past, elapsedMs(t));
 
     mtmd_input_chunks_free(chunks);
-    for (auto * b : bitmaps) mtmd_bitmap_free(b);
+
+    for (auto * b : bitmaps) {
+        mtmd_bitmap_free(b);
+    }
 
     if (ev != 0) {
-        LOGE("DIAG CPP_PREFILL_FAILED rc=%d", ev);
+        diag.errorf("DIAG CPP_PREFILL_FAILED rc=%d", ev);
+
+        diag.emitf(
+                "DIAG CPP_PREDICT_END reason=prefill_error total_elapsed_ms=%lld",
+                elapsedMs(tStart));
+
         return env->NewStringUTF("");
     }
 
-    // 6. Original sampler chain.
+    diag.emitf(
+            "DIAG CPP_PREFILL_CONTEXT n_past=%d n_ctx=%d",
+            (int) n_past,
+            (int) llama_n_ctx(vlm->lctx));
+
+    // 7. Original sampler chain. Parameters intentionally unchanged.
     const llama_vocab * vocab = llama_model_get_vocab(vlm->model);
 
     llama_sampler * smpl = llama_sampler_chain_init(
             llama_sampler_chain_default_params());
 
-    llama_sampler_chain_add(smpl,
+    llama_sampler_chain_add(
+            smpl,
             llama_sampler_init_penalties(64, 1.05f, 0.0f, 0.0f));
+
     llama_sampler_chain_add(smpl, llama_sampler_init_top_k(100));
     llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.8f, 1));
     llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     std::string result;
+
     llama_batch batch = llama_batch_init(1, 0, 1);
+
     int generated = 0;
+    int sampled = 0;
 
-    t = clock::now();
-    LOGI("DIAG CPP_GENERATION_START maxTokens=%d", (int) maxTokens);
+    long long sampleTotalMs = 0;
+    long long decodeTotalMs = 0;
 
+    std::string endReason = "max_tokens";
+
+    t = NativeClock::now();
+
+    diag.emitf(
+            "DIAG CPP_GENERATION_START maxTokens=%d",
+            (int) maxTokens);
+
+    // 8. Generate tokens.
     while (generated < maxTokens) {
-        const bool logStep = (generated == 0 || (generated % 16 == 0));
+        auto tSample = NativeClock::now();
 
-        if (logStep) {
-            LOGI("DIAG CPP_SAMPLE_START generated=%d", generated);
-        }
+        const llama_token id = llama_sampler_sample(
+                smpl,
+                vlm->lctx,
+                -1);
 
-        auto tSample = clock::now();
-        const llama_token id = llama_sampler_sample(smpl, vlm->lctx, -1);
-
-        if (logStep) {
-            LOGI("DIAG CPP_SAMPLE_END generated=%d elapsed_ms=%lld",
-                 generated, elapsed(tSample));
-        }
+        const long long sampleMs = elapsedMs(tSample);
+        sampleTotalMs += sampleMs;
+        sampled++;
 
         if (llama_vocab_is_eog(vocab, id)) {
-            LOGI("DIAG CPP_GENERATION_EOG generated=%d", generated);
+            endReason = "eog";
+
+            diag.emitf(
+                    "DIAG CPP_GENERATION_EOG generated=%d sampled=%d",
+                    generated, sampled);
+
             break;
         }
 
         char piece[256];
+
         const int n = llama_token_to_piece(
-                vocab, id, piece, sizeof(piece), 0, true);
+                vocab,
+                id,
+                piece,
+                sizeof(piece),
+                0,
+                true);
 
-        if (n > 0) result.append(piece, n);
+        if (n > 0) {
+            result.append(piece, n);
+        }
 
-        // Feed sampled token back. Original parameters unchanged.
+        // Feed sampled token back. Original behavior retained.
         batch.n_tokens = 1;
         batch.token[0] = id;
         batch.pos[0] = n_past++;
@@ -317,40 +520,54 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
         batch.seq_id[0][0] = 0;
         batch.logits[0] = 1;
 
-        if (logStep) {
-            LOGI("DIAG CPP_DECODE_START generated=%d", generated);
-        }
+        auto tDecode = NativeClock::now();
 
-        auto tDecode = clock::now();
         int decodeRc = llama_decode(vlm->lctx, batch);
 
-        if (logStep) {
-            LOGI("DIAG CPP_DECODE_END generated=%d rc=%d elapsed_ms=%lld",
-                 generated, decodeRc, elapsed(tDecode));
-        }
+        const long long decodeMs = elapsedMs(tDecode);
+        decodeTotalMs += decodeMs;
 
         if (decodeRc != 0) {
-            LOGE("DIAG CPP_DECODE_FAILED generated=%d rc=%d",
-                 generated, decodeRc);
+            endReason = "decode_error";
+
+            diag.errorf(
+                    "DIAG CPP_DECODE_FAILED generated=%d sampled=%d rc=%d elapsed_ms=%lld",
+                    generated, sampled, decodeRc, decodeMs);
+
             break;
         }
 
         generated++;
 
-        if (generated % 16 == 0) {
-            LOGI("DIAG CPP_GENERATION_PROGRESS generated=%d result_chars=%d",
-                 generated, (int) result.size());
+        // Report progress every 64 successfully decoded tokens.
+        if (generated % 64 == 0) {
+            diag.emitf(
+                    "DIAG CPP_GENERATION_PROGRESS generated=%d sampled=%d result_chars=%d sample_total_ms=%lld decode_total_ms=%lld elapsed_ms=%lld",
+                    generated,
+                    sampled,
+                    (int) result.size(),
+                    sampleTotalMs,
+                    decodeTotalMs,
+                    elapsedMs(t));
         }
     }
 
     llama_batch_free(batch);
     llama_sampler_free(smpl);
 
-    LOGI("DIAG CPP_GENERATION_END generated=%d result_chars=%d elapsed_ms=%lld",
-         generated, (int) result.size(), elapsed(t));
+    diag.emitf(
+            "DIAG CPP_GENERATION_END generated=%d sampled=%d result_chars=%d elapsed_ms=%lld end_reason=%s sample_total_ms=%lld decode_total_ms=%lld",
+            generated,
+            sampled,
+            (int) result.size(),
+            elapsedMs(t),
+            endReason.c_str(),
+            sampleTotalMs,
+            decodeTotalMs);
 
-    LOGI("DIAG CPP_PREDICT_END total_elapsed_ms=%lld",
-         elapsed(tStart));
+    diag.emitf(
+            "DIAG CPP_PREDICT_END total_elapsed_ms=%lld",
+            elapsedMs(tStart));
 
     return env->NewStringUTF(result.c_str());
 }
@@ -371,12 +588,18 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeBenchmark(
     };
 
     auto * vlm = reinterpret_cast<VlmContext *>(handle);
-    if (!vlm) return makeResult(0, 0, 0);
+
+    if (!vlm) {
+        return makeResult(0, 0, 0);
+    }
 
     llama_memory_clear(llama_get_memory(vlm->lctx), true);
 
     const char * pc = env->GetStringUTFChars(jPrompt, nullptr);
-    if (!pc) return makeResult(0, 0, 0);
+
+    if (!pc) {
+        return makeResult(0, 0, 0);
+    }
 
     std::string prompt(pc);
     env->ReleaseStringUTFChars(jPrompt, pc);
@@ -389,19 +612,36 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeBenchmark(
     text.parse_special = true;
 
     mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+
+    if (!chunks) {
+        return makeResult(0, 0, 0);
+    }
+
     if (mtmd_tokenize(vlm->mctx, chunks, &text, nullptr, 0) != 0) {
         mtmd_input_chunks_free(chunks);
         return makeResult(0, 0, 0);
     }
 
     llama_pos n_past = 0;
+
     int32_t ev = mtmd_helper_eval_chunks(
-            vlm->mctx, vlm->lctx, chunks, 0, 0, 512, true, &n_past);
+            vlm->mctx,
+            vlm->lctx,
+            chunks,
+            0,
+            0,
+            512,
+            true,
+            &n_past);
 
     mtmd_input_chunks_free(chunks);
-    if (ev != 0) return makeResult(0, 0, 0);
+
+    if (ev != 0) {
+        return makeResult(0, 0, 0);
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(vlm->model);
+
     llama_sampler * smpl = llama_sampler_chain_init(
             llama_sampler_chain_default_params());
 
@@ -409,12 +649,16 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeBenchmark(
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     llama_batch batch = llama_batch_init(1, 0, 1);
-    jlong ttftUs = 0, decodeUs = 0;
+
+    jlong ttftUs = 0;
+    jlong decodeUs = 0;
+
     int generated = 0;
     clock::time_point tPrev = t0;
 
     while (generated < maxTokens) {
         llama_token id = llama_sampler_sample(smpl, vlm->lctx, -1);
+
         auto now = clock::now();
 
         if (generated == 0) {
@@ -435,11 +679,14 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeBenchmark(
         batch.seq_id[0][0] = 0;
         batch.logits[0] = 1;
 
-        if (llama_decode(vlm->lctx, batch) != 0) break;
+        if (llama_decode(vlm->lctx, batch) != 0) {
+            break;
+        }
     }
 
     llama_batch_free(batch);
     llama_sampler_free(smpl);
+
     return makeResult(ttftUs, decodeUs, (jlong) generated);
 }
 
@@ -448,6 +695,7 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeFree(
         JNIEnv * /*env*/, jobject /*thiz*/, jlong handle) {
 
     auto * vlm = reinterpret_cast<VlmContext *>(handle);
+
     if (!vlm) return;
 
     if (vlm->mctx) mtmd_free(vlm->mctx);
