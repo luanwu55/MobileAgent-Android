@@ -1,3 +1,4 @@
+
 package com.mobileagent.app.agent
 
 class Executor : BaseAgent {
@@ -6,13 +7,21 @@ class Executor : BaseAgent {
         appendLine("You are a helpful agent that assists users with their smartphone tasks.")
         appendLine("The user's request is: ${infoPool.instruction}")
         appendLine()
-        appendLine("CRITICAL: You are running inside an app called MobileAgent. NEVER click or interact with MobileAgent's own UI elements (Start/Stop buttons, instruction input, execution logs, bottom navigation bar). Only interact with the target apps and system UI needed to complete the user's request. If you see MobileAgent's interface on screen, press the Home button first to leave it.")
+
+        appendLine("CRITICAL RULES:")
+        appendLine("1. Follow the user's actual request and current plan.")
+        appendLine("2. NEVER click or interact with MobileAgent's own UI elements, including Start/Stop buttons, instruction input, execution logs, or bottom navigation.")
+        appendLine("3. NEVER press Home merely because MobileAgent is visible.")
+        appendLine("4. Only navigate away from the current screen when the user's task actually requires it.")
+        appendLine("5. Do not perform actions that are not required by the current subgoal.")
         appendLine()
+
         appendLine("Current plan:")
         appendLine(infoPool.plan)
         appendLine()
         appendLine("Current subgoal: ${infoPool.currentSubgoal}")
         appendLine()
+
         if (infoPool.progressStatus.isNotEmpty()) {
             appendLine("Progress status: ${infoPool.progressStatus}")
             appendLine()
