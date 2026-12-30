@@ -401,25 +401,150 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
         return env->NewStringUTF("");
     }
 
-    // 6. Visual + text prefill.
+    // 6. Visual + text prefill with per-chunk diagnostics.
     llama_pos n_past = 0;
 
     t = NativeClock::now();
     diag.emit("DIAG CPP_PREFILL_START");
 
-    int32_t ev = mtmd_helper_eval_chunks(
-            vlm->mctx,
-            vlm->lctx,
-            chunks,
-            /*n_past*/ 0,
-            /*seq_id*/ 0,
-            /*n_batch*/ 512,
-            /*logits_last*/ true,
-            &n_past);
+    int32_t ev = 0;
+    const size_t chunkCount = mtmd_input_chunks_size(chunks);
+
+    diag.emitf(
+            "DIAG CPP_PREFILL_CHUNKS count=%zu",
+            chunkCount);
+
+    for (size_t i = 0; i < chunkCount; i++) {
+        const mtmd_input_chunk * chunk =
+                mtmd_input_chunks_get(chunks, i);
+
+        const auto chunkType = mtmd_input_chunk_get_type(chunk);
+        const size_t tokenCount =
+                mtmd_input_chunk_get_n_tokens(chunk);
+        const llama_pos positionCount =
+                mtmd_input_chunk_get_n_pos(chunk);
+
+        const char * typeName = "unknown";
+
+        if (chunkType == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            typeName = "text";
+        } else if (chunkType == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+            typeName = "image";
+        } else if (chunkType == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+            typeName = "audio";
+        }
+
+        diag.emitf(
+                "DIAG PREFILL_CHUNK_START index=%zu type=%s tokens=%zu positions=%lld n_past=%lld",
+                i,
+                typeName,
+                tokenCount,
+                (long long) positionCount,
+                (long long) n_past);
+
+        llama_pos nextPast = n_past;
+        const bool logitsLast = (i == chunkCount - 1);
+
+        if (chunkType == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+            auto tText = NativeClock::now();
+
+            diag.emitf(
+                    "DIAG TEXT_PREFILL_START index=%zu tokens=%zu",
+                    i,
+                    tokenCount);
+
+            ev = mtmd_helper_eval_chunk_single(
+                    vlm->mctx,
+                    vlm->lctx,
+                    chunk,
+                    n_past,
+                    0,
+                    512,
+                    logitsLast,
+                    &nextPast);
+
+            diag.emitf(
+                    "DIAG TEXT_PREFILL_END index=%zu rc=%d elapsed_ms=%lld",
+                    i,
+                    ev,
+                    elapsedMs(tText));
+
+        } else if (
+                chunkType == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+                chunkType == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+
+            auto tEncode = NativeClock::now();
+
+            diag.emitf(
+                    "DIAG VISUAL_ENCODE_START index=%zu type=%s tokens=%zu",
+                    i,
+                    typeName,
+                    tokenCount);
+
+            ev = mtmd_encode_chunk(vlm->mctx, chunk);
+
+            diag.emitf(
+                    "DIAG VISUAL_ENCODE_END index=%zu rc=%d elapsed_ms=%lld",
+                    i,
+                    ev,
+                    elapsedMs(tEncode));
+
+            if (ev == 0) {
+                float * embd = mtmd_get_output_embd(vlm->mctx);
+
+                auto tDecode = NativeClock::now();
+
+                diag.emitf(
+                        "DIAG VISUAL_DECODE_START index=%zu tokens=%zu",
+                        i,
+                        tokenCount);
+
+                ev = mtmd_helper_decode_image_chunk(
+                        vlm->mctx,
+                        vlm->lctx,
+                        chunk,
+                        embd,
+                        n_past,
+                        0,
+                        512,
+                        &nextPast);
+
+                diag.emitf(
+                        "DIAG VISUAL_DECODE_END index=%zu rc=%d elapsed_ms=%lld",
+                        i,
+                        ev,
+                        elapsedMs(tDecode));
+            }
+
+        } else {
+            ev = -1;
+            diag.errorf(
+                    "DIAG PREFILL_UNSUPPORTED_CHUNK index=%zu",
+                    i);
+        }
+
+        if (ev != 0) {
+            diag.errorf(
+                    "DIAG PREFILL_CHUNK_FAILED index=%zu type=%s rc=%d",
+                    i,
+                    typeName,
+                    ev);
+            break;
+        }
+
+        n_past = nextPast;
+
+        diag.emitf(
+                "DIAG PREFILL_CHUNK_END index=%zu n_past=%lld",
+                i,
+                (long long) n_past);
+    }
 
     diag.emitf(
             "DIAG CPP_PREFILL_END rc=%d n_past=%d elapsed_ms=%lld",
-            ev, (int) n_past, elapsedMs(t));
+            ev,
+            (int) n_past,
+            elapsedMs(t));
 
     mtmd_input_chunks_free(chunks);
 
