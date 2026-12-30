@@ -339,7 +339,7 @@ val managerPrompt = buildString {
     }
 
     appendLine("OUTPUT FORMAT:")
-    appendLine("Return exactly these two sections.")
+    appendLine("Return exactly these two sections, using the exact headings ### Thought ### and ### Plan ###.")
     appendLine("The Thought section must contain your actual screen analysis or response in Simplified Chinese.")
     appendLine("The Plan section must contain the action plan in Simplified Chinese, or exactly Finished when no action is needed.")
     appendLine()
