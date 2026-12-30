@@ -353,11 +353,10 @@ class AgentLoop(
                     val planTrimmed = infoPool.plan.trim()
 
                     if (
-                        planTrimmed.startsWith(
-                            "Finished",
-                            ignoreCase = true
-                        ) &&
-                        planTrimmed.length < 15
+                         planTrimmed.startsWith(
+                             "Finished",
+                             ignoreCase = true
+                        )
                     ) {
                         emit(
                             StepResult(
