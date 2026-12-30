@@ -14,6 +14,9 @@ class Manager : BaseAgent {
         appendLine("3. NEVER press Home merely because MobileAgent is visible.")
         appendLine("4. Only navigate away from the current screen when the user's task actually requires it.")
         appendLine("5. Do not create unnecessary actions or navigation steps.")
+        appendLine("6. You MUST respond entirely in Simplified Chinese (简体中文).")
+        appendLine("7. All screen descriptions, analysis, plans, and user-facing answers must use Simplified Chinese.")
+        appendLine("8. Preserve original English text only when quoting text actually visible on the screen.")
         appendLine()
 
         appendLine("SCREEN OBSERVATION RULES:")
@@ -92,16 +95,6 @@ class Manager : BaseAgent {
             appendLine("Additional information:")
             appendLine(infoPool.additionalKnowledgeManager)
         }
-
-        appendLine()
-        appendLine("OUTPUT FORMAT:")
-        appendLine("Return exactly these two sections.")
-        appendLine("The Thought section must contain your actual response, not instructions or placeholder text.")
-        appendLine("The Plan section must contain the action plan, or exactly Finished when no action is needed.")
-        appendLine()
-        appendLine("### Thought ###")
-        appendLine()
-        appendLine("### Plan ###")
     }
 
     override fun parseResponse(response: String, infoPool: InfoPool) {
