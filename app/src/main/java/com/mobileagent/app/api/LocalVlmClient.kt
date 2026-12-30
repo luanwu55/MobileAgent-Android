@@ -6,7 +6,9 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Log
 import com.mobileagent.app.data.ModelDownloadManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -31,11 +33,13 @@ class LocalVlmClient(
     @Volatile
     private var ready = false
 
+    @Volatile
+    private var closed = false
+
     private val appContext = context.applicationContext
 
     /**
      * Write diagnostic records to both Logcat and a persistent file.
-     * Each record is closed immediately to preserve logs before native crashes.
      */
     private fun diag(message: String, error: Throwable? = null) {
         if (error == null) {
@@ -47,8 +51,9 @@ class LocalVlmClient(
         try {
             synchronized(fileLock) {
                 val dir = File(appContext.filesDir, "diagnostics")
-                if (!dir.exists()) {
-                    dir.mkdirs()
+                if (!dir.exists() && !dir.mkdirs()) {
+                    Log.e(TAG, "DIAG FILE_DIR_CREATE_FAILED")
+                    return
                 }
 
                 val file = File(dir, "local-vlm.log")
@@ -78,7 +83,15 @@ class LocalVlmClient(
         }
     }
 
+    /**
+     * Must only be called while mutex is held.
+     */
     private fun ensureEngine(): Boolean {
+        if (closed) {
+            diag("DIAG ENGINE_LOAD_REJECTED client_closed")
+            return false
+        }
+
         if (ready) return true
 
         val start = SystemClock.elapsedRealtime()
@@ -86,7 +99,10 @@ class LocalVlmClient(
 
         val entry = ModelManifest.findById(config.localModelId)
         if (entry == null) {
-            diag("DIAG ENGINE_LOAD_FAILED unknown local model id: ${config.localModelId}")
+            diag(
+                "DIAG ENGINE_LOAD_FAILED unknown local model id: " +
+                    config.localModelId
+            )
             return false
         }
 
@@ -130,12 +146,16 @@ class LocalVlmClient(
         val requestStart = SystemClock.elapsedRealtime()
         diag("DIAG REQUEST_START images=${images.size}")
 
-        mutex.withLock {
-            runCatching {
+        try {
+            mutex.withLock {
                 val lockElapsed =
                     SystemClock.elapsedRealtime() - requestStart
 
                 diag("DIAG MUTEX_ACQUIRED elapsed=${lockElapsed}ms")
+
+                if (closed) {
+                    error("Local VLM client has already been closed")
+                }
 
                 val loadStart = SystemClock.elapsedRealtime()
 
@@ -186,6 +206,7 @@ class LocalVlmClient(
 
                 val predictStart = SystemClock.elapsedRealtime()
 
+                // The mutex remains held for the entire synchronous JNI call.
                 val out = engine.predict(prompt, jpegs, MAX_TOKENS)
 
                 diag(
@@ -203,37 +224,73 @@ class LocalVlmClient(
                         "${SystemClock.elapsedRealtime() - requestStart}ms"
                 )
 
-                out
-            }.onFailure {
-                diag(
-                    "DIAG REQUEST_FAILED totalElapsed=" +
-                        "${SystemClock.elapsedRealtime() - requestStart}ms " +
-                        "error=${it.message}",
-                    it
-                )
+                Result.success(out)
+            }
+        } catch (cancelled: CancellationException) {
+            diag(
+                "DIAG REQUEST_CANCELLED totalElapsed=" +
+                    "${SystemClock.elapsedRealtime() - requestStart}ms"
+            )
+            throw cancelled
+        } catch (t: Throwable) {
+            diag(
+                "DIAG REQUEST_FAILED totalElapsed=" +
+                    "${SystemClock.elapsedRealtime() - requestStart}ms " +
+                    "error=${t.message}",
+                t
+            )
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Synchronous compatibility wrapper.
+     *
+     * Waits for any active prediction to release the mutex before freeing
+     * the native engine. The service lifecycle will be converted to
+     * suspend-based cleanup in the next step.
+     */
+    fun close() {
+        runBlocking {
+            mutex.withLock {
+                if (closed) {
+                    return@withLock
+                }
+
+                diag("DIAG ENGINE_CLOSE_START")
+
+                closed = true
+                ready = false
+
+                engine.free()
+
+                diag("DIAG ENGINE_CLOSE_COMPLETE")
             }
         }
     }
 
-    /** Frees the cached native engine. Safe to call multiple times. */
-    fun close() {
-        diag("DIAG ENGINE_CLOSE")
-        engine.free()
-        ready = false
-        diag("DIAG ENGINE_CLOSE_COMPLETE")
-    }
-
     private fun encodeJpeg(bitmap: Bitmap): ByteArray {
         val resized = ImageEncoder.resizeForModel(bitmap)
-        val out = ByteArrayOutputStream()
 
-        resized.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+        try {
+            return ByteArrayOutputStream().use { out ->
+                val success = resized.compress(
+                    Bitmap.CompressFormat.JPEG,
+                    JPEG_QUALITY,
+                    out
+                )
 
-        if (resized !== bitmap) {
-            resized.recycle()
+                check(success) {
+                    "Failed to encode screenshot as JPEG"
+                }
+
+                out.toByteArray()
+            }
+        } finally {
+            if (resized !== bitmap && !resized.isRecycled) {
+                resized.recycle()
+            }
         }
-
-        return out.toByteArray()
     }
 
     private fun threadCount(): Int =
