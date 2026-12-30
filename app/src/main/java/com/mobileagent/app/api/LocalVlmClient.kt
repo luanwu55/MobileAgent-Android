@@ -39,7 +39,8 @@ class LocalVlmClient(
     private val appContext = context.applicationContext
 
     /**
-     * Write diagnostic records to both Logcat and a persistent file.
+     * Write diagnostic records to Logcat and independently to
+     * internal and app-specific external storage.
      */
     private fun diag(message: String, error: Throwable? = null) {
         if (error == null) {
@@ -48,38 +49,96 @@ class LocalVlmClient(
             Log.e(TAG, message, error)
         }
 
-        try {
-            synchronized(fileLock) {
-                val dir = File(appContext.filesDir, "diagnostics")
-                if (!dir.exists() && !dir.mkdirs()) {
-                    Log.e(TAG, "DIAG FILE_DIR_CREATE_FAILED")
-                    return
-                }
+        synchronized(fileLock) {
+            val timestamp = SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss.SSS",
+                Locale.US
+            ).format(Date())
 
-                val file = File(dir, "local-vlm.log")
-                val timestamp = SimpleDateFormat(
-                    "yyyy-MM-dd HH:mm:ss.SSS",
-                    Locale.US
-                ).format(Date())
+            var successCount = 0
 
-                FileOutputStream(file, true).bufferedWriter(Charsets.UTF_8).use {
-                    it.append(timestamp)
-                    it.append(" | elapsed=")
-                    it.append(SystemClock.elapsedRealtime().toString())
-                    it.append(" | ")
-                    it.append(message)
-                    it.newLine()
-
-                    if (error != null) {
-                        it.append(Log.getStackTraceString(error))
-                        it.newLine()
+            fun writeToDirectory(label: String, dir: File) {
+                try {
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        throw IllegalStateException(
+                            "Cannot create directory: ${dir.absolutePath}"
+                        )
                     }
 
-                    it.flush()
+                    if (!dir.isDirectory) {
+                        throw IllegalStateException(
+                            "Path is not a directory: ${dir.absolutePath}"
+                        )
+                    }
+
+                    val file = File(dir, LOG_FILE_NAME)
+
+                    FileOutputStream(file, true).bufferedWriter(
+                        Charsets.UTF_8
+                    ).use { writer ->
+                        writer.append(timestamp)
+                        writer.append(" | elapsed=")
+                        writer.append(
+                            SystemClock.elapsedRealtime().toString()
+                        )
+                        writer.append(" | target=")
+                        writer.append(label)
+                        writer.append(" | ")
+                        writer.append(message)
+                        writer.newLine()
+
+                        if (error != null) {
+                            writer.append(
+                                Log.getStackTraceString(error)
+                            )
+                            writer.newLine()
+                        }
+
+                        writer.flush()
+                    }
+
+                    successCount++
+
+                    Log.i(
+                        TAG,
+                        "DIAG FILE_WRITE_OK target=$label " +
+                            "path=${file.absolutePath}"
+                    )
+                } catch (e: Exception) {
+                    Log.e(
+                        TAG,
+                        "DIAG FILE_WRITE_FAILED target=$label " +
+                            "error=${e.message}",
+                        e
+                    )
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "DIAG FILE_WRITE_FAILED: ${e.message}", e)
+
+            // Private internal app storage.
+            writeToDirectory(
+                "internal",
+                File(appContext.filesDir, "diagnostics")
+            )
+
+            // App-specific external storage.
+            // Normally visible through Android/data/<package>/files/.
+            val externalDir = appContext.getExternalFilesDir("diagnostics")
+
+            if (externalDir != null) {
+                writeToDirectory("external", externalDir)
+            } else {
+                Log.e(
+                    TAG,
+                    "DIAG EXTERNAL_DIR_UNAVAILABLE"
+                )
+            }
+
+            if (successCount == 0) {
+                Log.e(
+                    TAG,
+                    "DIAG ALL_FILE_WRITES_FAILED"
+                )
+            }
         }
     }
 
@@ -301,6 +360,7 @@ class LocalVlmClient(
         private const val N_CTX = 8192
         private const val MAX_TOKENS = 1024
         private const val JPEG_QUALITY = 85
+        private const val LOG_FILE_NAME = "local-vlm.log"
 
         private val fileLock = Any()
     }
