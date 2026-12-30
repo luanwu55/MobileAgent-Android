@@ -1,3 +1,4 @@
+
 package com.mobileagent.app.agent
 
 object PromptConstants {
@@ -29,22 +30,22 @@ Your output should strictly follow the format below:
 """.trimIndent()
 
     val REFLECTOR_OUTPUT_FORMAT = """
-Your output should strictly follow the format below:
+Your output must strictly follow this format. Keep all section headings and outcome labels exactly as written.
 
 ### Outcome ###
-[One of: A, B, or C]
+[Output exactly one of: A, B, or C]
 A: Successful or Partially Successful - the action produced visible changes aligned with the intent.
 B: Failed - wrong page or unexpected result, need to go back to previous state.
 C: Failed - no visible changes produced (e.g., swipe reached bottom, element not clickable).
 
 ### Error Description ###
-[Detailed description of what went wrong, or "None" if outcome is A]
+[用简体中文详细描述发生的问题。如果 Outcome 是 A，必须填写 None。]
 """.trimIndent()
 
     val NOTETAKER_OUTPUT_FORMAT = """
-Your output should strictly follow the format below:
+Your output must strictly follow this format. Keep the section heading exactly as written.
 
 ### Important Notes ###
-[Updated notes combining existing notes with any new important information extracted from the current screen. Only keep significant textual/visual information relevant to the task. Do not take notes on low-level actions. Do not repeat the user request or progress status. Do not make up content you are not sure about.]
+[用简体中文整理现有记录，并补充当前屏幕中提取到的重要信息。只保留与任务相关的重要文字或视觉信息，例如代码、数字、名称等。不要记录低级操作过程，不要重复用户请求或任务进度，不要编造无法确认的信息。如果没有新的重要信息，原样保留已有记录。]
 """.trimIndent()
 }
