@@ -1,7 +1,15 @@
+
 package com.mobileagent.app.api
 
 import android.os.SystemClock
 import android.util.Log
+
+/**
+ * Receives diagnostic messages from the native inference engine.
+ */
+fun interface NativeDiagnosticCallback {
+    fun onDiagnostic(message: String)
+}
 
 /**
  * Thin Kotlin facade over the native llama.cpp + libmtmd engine.
@@ -74,7 +82,8 @@ class LlamaVlmEngine {
     fun predict(
         prompt: String,
         images: Array<ByteArray>,
-        maxTokens: Int
+        maxTokens: Int,
+        onDiagnostic: (String) -> Unit
     ): String {
         val start = SystemClock.elapsedRealtime()
 
@@ -90,11 +99,24 @@ class LlamaVlmEngine {
                 "LlamaVlmEngine not loaded"
             }
 
+            val callback = NativeDiagnosticCallback { message ->
+                try {
+                    onDiagnostic(message)
+                } catch (t: Throwable) {
+                    Log.e(
+                        TAG,
+                        "DIAG NATIVE_CALLBACK_FAILED",
+                        t
+                    )
+                }
+            }
+
             nativePredict(
                 handle,
                 prompt,
                 images,
-                maxTokens
+                maxTokens,
+                callback
             )
         }
 
@@ -189,7 +211,8 @@ class LlamaVlmEngine {
         handle: Long,
         prompt: String,
         images: Array<ByteArray>,
-        maxTokens: Int
+        maxTokens: Int,
+        diagnosticCallback: NativeDiagnosticCallback
     ): String
 
     private external fun nativeBenchmark(
