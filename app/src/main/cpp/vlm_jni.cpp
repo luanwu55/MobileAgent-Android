@@ -696,13 +696,14 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
             const int32_t decodeRc = llama_decode(vlm->lctx, batch.value);
             const long long decodeMs = elapsedMs(decodeStart);
             decodeTotalMs += decodeMs;
-            if (decodeRc != 0) {
-    LOGE("DIAG JNI_BENCHMARK_DECODE_FAILED generated=%lld rc=%d",
-         static_cast<long long>(generated), decodeRc);
-    throw std::runtime_error(
-            "benchmark llama_decode failed, rc=" +
-            std::to_string(decodeRc));
-}
+                        if (decodeRc != 0) {
+                endReason = "decode_error";
+                diag.errorf("DIAG CPP_DECODE_FAILED generated=%d sampled=%d rc=%d elapsed_ms=%lld",
+                            generated, sampled, decodeRc, decodeMs);
+                throw std::runtime_error(
+                        "llama_decode failed during prediction, rc=" +
+                        std::to_string(decodeRc));
+            }
     endReason = "decode_error";
     diag.errorf("DIAG CPP_DECODE_FAILED generated=%d sampled=%d rc=%d elapsed_ms=%lld",
                 generated, sampled, decodeRc, decodeMs);
