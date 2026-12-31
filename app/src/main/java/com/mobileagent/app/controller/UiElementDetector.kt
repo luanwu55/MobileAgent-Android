@@ -246,54 +246,83 @@ object UiElementDetector {
 
     fun buildElementListText(
         elements: List<UiElement>,
-        windowDiagnostics: List<String>
-    ): String {
-        return buildString {
-            appendLine("ACCESSIBILITY WINDOW DIAGNOSTICS:")
+    
+fun buildElementListText(
+    elements: List<UiElement>
+): String {
+    return buildString {
+        appendLine("Detected UI elements on screen:")
 
-            for (diagnostic in windowDiagnostics) {
-                appendLine(diagnostic)
+        if (elements.isEmpty()) {
+            appendLine("No visible UI elements detected.")
+            return@buildString
+        }
+
+        val maxElements = 80
+        val maxChars = 8000
+        var included = 0
+
+        for (el in elements.take(maxElements)) {
+            val type = el.className.substringAfterLast(".")
+
+            val text = when {
+                el.text.isNotBlank() ->
+                    "\"${el.text.take(50)}\""
+
+                el.contentDescription.isNotBlank() ->
+                    "desc:\"${el.contentDescription.take(50)}\""
+
+                else ->
+                    "(no text)"
             }
 
-            appendLine()
-            appendLine("Detected UI elements on screen:")
+            val center =
+                "${(el.bounds.left + el.bounds.right) / 2}, " +
+                    "${(el.bounds.top + el.bounds.bottom) / 2}"
 
-            if (elements.isEmpty()) {
-                appendLine("No visible UI elements detected.")
-                return@buildString
+            val flags = buildList {
+                if (el.isClickable) add("clickable")
+                if (el.isScrollable) add("scrollable")
+            }.joinToString(",")
+
+            val line =
+                "[${el.index}] $type $text " +
+                    "at center($center) " +
+                    "bounds(${el.bounds}) $flags\n"
+
+            if (length + line.length > maxChars) {
+                appendLine("UI_ELEMENT_LIMIT_REACHED: $maxChars characters")
+                break
             }
 
-            for (el in elements) {
-                val type = el.className.substringAfterLast(".")
+            append(line)
+            included++
+        }
 
-                val text = when {
-                    el.text.isNotBlank() ->
-                        "\"${el.text}\""
-
-                    el.contentDescription.isNotBlank() ->
-                        "desc:\"${el.contentDescription}\""
-
-                    else ->
-                        "(no text)"
-                }
-
-                val center =
-                    "${(el.bounds.left + el.bounds.right) / 2}, " +
-                        "${(el.bounds.top + el.bounds.bottom) / 2}"
-
-                val flags = buildList {
-                    if (el.isClickable) add("clickable")
-                    if (el.isScrollable) add("scrollable")
-                }.joinToString(",")
-
-                appendLine(
-                    "[${el.index}] $type $text " +
-                        "at center($center) " +
-                        "bounds(${el.bounds}) $flags"
-                )
-            }
+        if (elements.size > included) {
+            appendLine(
+                "UI_ELEMENTS_TRUNCATED: included=$included total=${elements.size}"
+            )
         }
     }
+}
+
+fun buildDiagnosticsText(
+    elements: List<UiElement>,
+    windowDiagnostics: List<String>
+): String {
+    return buildString {
+        appendLine("ACCESSIBILITY WINDOW DIAGNOSTICS:")
+
+        for (diagnostic in windowDiagnostics) {
+            appendLine(diagnostic)
+        }
+
+        appendLine()
+        append(buildElementListText(elements))
+    }
+}
+
 
     private fun safeValue(value: Any?): String {
         return try {
