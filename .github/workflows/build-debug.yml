@@ -117,7 +117,7 @@ jobs:
           echo "The generic OpenCL loader will NOT be copied into the APK."
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug
+        run: ./gradlew assembleDebug --stacktrace --info
 
       - name: Inspect APK native libraries
         shell: bash
