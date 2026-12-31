@@ -177,10 +177,12 @@ class LocalVlmClient(
         diag("DIAG MODEL_FILES_OK")
 
         ready = engine.load(
-            base.absolutePath,
-            mmproj.absolutePath,
-            threadCount(),
-            N_CTX
+    base.absolutePath,
+    mmproj.absolutePath,
+    appContext.applicationInfo.nativeLibraryDir,
+    threadCount(),
+    N_CTX
+)
         )
 
         val elapsed = SystemClock.elapsedRealtime() - start
