@@ -30,11 +30,12 @@ class LlamaVlmEngine {
 
     /** Loads the base GGUF + mmproj projector. Returns true on success. */
     fun load(
-        modelPath: String,
-        mmprojPath: String,
-        nThreads: Int,
-        nCtx: Int
-    ): Boolean {
+    modelPath: String,
+    mmprojPath: String,
+    nativeLibraryDir: String,
+    nThreads: Int,
+    nCtx: Int
+): Boolean {
         return synchronized(nativeLock) {
             if (handle != 0L) {
                 return@synchronized true
@@ -51,11 +52,12 @@ class LlamaVlmEngine {
                 ensureLibraryLoaded()
 
                 val newHandle = nativeInit(
-                    modelPath,
-                    mmprojPath,
-                    nThreads,
-                    nCtx
-                )
+    modelPath,
+    mmprojPath,
+    nativeLibraryDir,
+    nThreads,
+    nCtx
+)
 
                 handle = newHandle
 
@@ -201,12 +203,12 @@ class LlamaVlmEngine {
     }
 
     private external fun nativeInit(
-        modelPath: String,
-        mmprojPath: String,
-        nThreads: Int,
-        nCtx: Int
-    ): Long
-
+    modelPath: String,
+    mmprojPath: String,
+    nativeLibraryDir: String,
+    nThreads: Int,
+    nCtx: Int
+): Long
     private external fun nativePredict(
         handle: Long,
         prompt: String,
