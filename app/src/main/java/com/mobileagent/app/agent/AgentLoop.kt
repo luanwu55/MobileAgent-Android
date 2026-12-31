@@ -294,7 +294,11 @@ val uiElements = uiDetection.elements
 
                 val elementListText =
     com.mobileagent.app.controller.UiElementDetector
-        .buildElementListText(
+        .buildElementListText(uiElements)
+
+val diagnosticText =
+    com.mobileagent.app.controller.UiElementDetector
+        .buildDiagnosticsText(
             uiElements,
             uiDetection.windowDiagnostics
         )
@@ -304,11 +308,11 @@ val uiElements = uiDetection.elements
         step = step,
         phase = "screenshot",
         message = "Detected ${uiElements.size} UI elements",
-        response = if (elementListText.isNotBlank()) {
-            elementListText
-        } else {
-            "ACCESSIBILITY_DIAGNOSTIC: No visible UI elements or readable text were returned."
-        }
+        response = if (diagnosticText.isNotBlank()) {
+    diagnosticText
+} else {
+    "ACCESSIBILITY_DIAGNOSTIC: No visible UI elements or readable text were returned."
+}
     )
 )
 
