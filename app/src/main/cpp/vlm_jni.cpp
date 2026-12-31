@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "llama.h"
+#include "ggml-backend.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "chat.h"
@@ -472,21 +473,74 @@ static std::string formatUserPrompt(
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_mobileagent_app_api_LlamaVlmEngine_nativeInit(
         JNIEnv * env, jobject /*thiz*/,
-        jstring jModelPath, jstring jMmprojPath, jint nThreads, jint nCtx) {
+        jstring jModelPath, jstring jMmprojPath,
+        jstring jNativeLibraryDir, jint nThreads, jint nCtx) {
     LOGI("DIAG JNI_INIT_NATIVE_START");
+
     try {
-        if (!env || !jModelPath || !jMmprojPath) {
-            throw std::invalid_argument("model path or mmproj path is null");
+        if (!env || !jModelPath || !jMmprojPath ||
+            !jNativeLibraryDir) {
+            throw std::invalid_argument(
+                    "model path, mmproj path or native library directory is null");
         }
+
         const std::string modelPath = jstringToUtf8(env, jModelPath);
         const std::string mmprojPath = jstringToUtf8(env, jMmprojPath);
-        if (modelPath.empty() || mmprojPath.empty()) {
-            throw std::invalid_argument("model path or mmproj path is empty");
+        const std::string nativeLibraryDir =
+                jstringToUtf8(env, jNativeLibraryDir);
+
+        if (modelPath.empty() || mmprojPath.empty() ||
+            nativeLibraryDir.empty()) {
+            throw std::invalid_argument(
+                    "model path, mmproj path or native library directory is empty");
         }
-        if (nCtx <= 0) throw std::invalid_argument("nCtx must be positive");
+
+        if (nCtx <= 0) {
+            throw std::invalid_argument("nCtx must be positive");
+        }
+
         const int threads = std::max(1, static_cast<int>(nThreads));
 
-        std::call_once(backendInitFlag, []() { llama_backend_init(); });
+        LOGI("DIAG BACKEND_LOAD_START dir=%s",
+             nativeLibraryDir.c_str());
+
+        std::call_once(backendInitFlag, [&]() {
+            ggml_backend_load_all_from_path(
+                    nativeLibraryDir.c_str());
+
+            ggml_backend_reg_t cpuReg =
+                    ggml_backend_reg_by_name("CPU");
+
+            if (!cpuReg) {
+                throw std::runtime_error(
+                        "CPU dynamic backend registration failed");
+            }
+
+            LOGI("DIAG BACKEND_CPU_REGISTERED devices=%zu",
+                 ggml_backend_reg_dev_count(cpuReg));
+
+            ggml_backend_reg_t openclReg =
+                    ggml_backend_reg_by_name("OPENCL");
+
+            if (openclReg) {
+                LOGI("DIAG BACKEND_OPENCL_REGISTERED devices=%zu",
+                     ggml_backend_reg_dev_count(openclReg));
+            } else {
+                LOGI("DIAG BACKEND_OPENCL_NOT_REGISTERED");
+            }
+
+            for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+                ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+
+                LOGI("DIAG BACKEND_REG name=%s devices=%zu",
+                     ggml_backend_reg_name(reg),
+                     ggml_backend_reg_dev_count(reg));
+            }
+        });
+
+        llama_backend_init();
+
+        LOGI("DIAG BACKEND_LOAD_COMPLETE");
 
         std::unique_ptr<VlmContext> vlm(new VlmContext());
         vlm->n_threads = threads;
