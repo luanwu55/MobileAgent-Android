@@ -9,14 +9,15 @@ set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
 
-# Shared libraries and dynamic backends
+# Shared libraries with statically registered CPU backend
 set(BUILD_SHARED_LIBS       ON  CACHE BOOL "" FORCE)
-set(GGML_BACKEND_DL         ON  CACHE BOOL "" FORCE)
-set(GGML_CPU_ALL_VARIANTS   ON  CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL         OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_ALL_VARIANTS   OFF CACHE BOOL "" FORCE)
+set(GGML_CPU               ON  CACHE BOOL "" FORCE)
 
-# OpenCL backend for Qualcomm Adreno
-set(GGML_OPENCL                  ON CACHE BOOL "" FORCE)
-set(GGML_OPENCL_USE_ADRENO_KERNELS ON CACHE BOOL "" FORCE)
+# Disable OpenCL for the initial CPU baseline
+set(GGML_OPENCL                  OFF CACHE BOOL "" FORCE)
+set(GGML_OPENCL_USE_ADRENO_KERNELS OFF CACHE BOOL "" FORCE)
 
 set(GGML_OPENMP          OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE       OFF CACHE BOOL "" FORCE)
