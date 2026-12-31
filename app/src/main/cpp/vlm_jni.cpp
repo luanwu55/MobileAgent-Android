@@ -596,11 +596,35 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeInit(
         LOGI("DIAG JNI_INIT_NATIVE_END n_ctx=%d threads=%d n_batch=%d",
              nCtx, threads, vlm->n_batch);
         return reinterpret_cast<jlong>(vlm.release());
-    } catch (const std::exception & e) {
+        } catch (const std::exception & e) {
         LOGE("DIAG JNI_INIT_FAILED: %s", e.what());
+
+        if (env && !env->ExceptionCheck()) {
+            jclass exceptionClass =
+                    env->FindClass("java/lang/IllegalStateException");
+
+            if (exceptionClass) {
+                env->ThrowNew(exceptionClass, e.what());
+                env->DeleteLocalRef(exceptionClass);
+            }
+        }
+
     } catch (...) {
         LOGE("DIAG JNI_INIT_FAILED: unknown native exception");
+
+        if (env && !env->ExceptionCheck()) {
+            jclass exceptionClass =
+                    env->FindClass("java/lang/IllegalStateException");
+
+            if (exceptionClass) {
+                env->ThrowNew(
+                        exceptionClass,
+                        "Unknown native model initialization error");
+                env->DeleteLocalRef(exceptionClass);
+            }
+        }
     }
+
     return 0;
 }
 
