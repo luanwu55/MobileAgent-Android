@@ -1,3 +1,4 @@
+
 // JNI bridge: on-device vision-language inference via llama.cpp + libmtmd.
 // This file targets the llama.cpp submodule API pinned by this repository.
 
@@ -441,6 +442,31 @@ static jlongArray makeBenchmarkResult(JNIEnv * env, jlong ttft, jlong decode, jl
     return result;
 }
 
+static std::string formatUserPrompt(
+        const VlmContext * vlm,
+        const std::string & prompt) {
+    if (!vlm || !vlm->chatTemplates) {
+        throw std::runtime_error("chat templates are not initialized");
+    }
+
+    common_chat_msg message;
+    message.role = "user";
+    message.content = prompt;
+
+    const std::string formatted = common_chat_format_single(
+            vlm->chatTemplates.get(),
+            {},
+            message,
+            true,
+            true);
+
+    if (formatted.empty()) {
+        throw std::runtime_error("chat template produced an empty prompt");
+    }
+
+    return formatted;
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jlong JNICALL
@@ -471,7 +497,8 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeInit(
         modelParams.n_gpu_layers = 0;
         vlm->model = llama_model_load_from_file(modelPath.c_str(), modelParams);
         if (!vlm->model) throw std::runtime_error("failed to load base model");
-                // Initialize the model's native chat template from GGUF metadata.
+
+        // Initialize the model's native chat template from GGUF metadata.
         const char * modelTemplate =
                 llama_model_chat_template(vlm->model, nullptr);
 
@@ -617,8 +644,11 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
         bitmapRefs.reserve(bitmapOwners.size());
         for (const auto & bitmap : bitmapOwners) bitmapRefs.push_back(bitmap.get());
 
+        const std::string formattedPrompt =
+                formatUserPrompt(vlm, prompt);
+
         mtmd_input_text inputText{};
-        inputText.text = prompt.c_str();
+        inputText.text = formattedPrompt.c_str();
         inputText.add_special = true;
         inputText.parse_special = true;
 
@@ -739,7 +769,7 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
             const int32_t decodeRc = llama_decode(vlm->lctx, batch.value);
             const long long decodeMs = elapsedMs(decodeStart);
             decodeTotalMs += decodeMs;
-                        if (decodeRc != 0) {
+            if (decodeRc != 0) {
                 endReason = "decode_error";
                 diag.errorf("DIAG CPP_DECODE_FAILED generated=%d sampled=%d rc=%d elapsed_ms=%lld",
                             generated, sampled, decodeRc, decodeMs);
@@ -747,7 +777,7 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativePredict(
                         "llama_decode failed during prediction, rc=" +
                         std::to_string(decodeRc));
             }
-    
+
             ++nPast;
             ++generated;
             if (generated % 64 == 0) {
@@ -787,9 +817,11 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeBenchmark(
     try {
         llama_memory_clear(llama_get_memory(vlm->lctx), true);
         const std::string prompt = jstringToUtf8(env, jPrompt);
+        const std::string formattedPrompt =
+                formatUserPrompt(vlm, prompt);
 
         mtmd_input_text inputText{};
-        inputText.text = prompt.c_str();
+        inputText.text = formattedPrompt.c_str();
         inputText.add_special = true;
         inputText.parse_special = true;
         ChunksPtr chunks(mtmd_input_chunks_init());
@@ -841,7 +873,7 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeBenchmark(
 
             setSingleTokenBatch(batch, token, nPast);
             const int32_t decodeRc = llama_decode(vlm->lctx, batch.value);
-                        if (decodeRc != 0) {
+            if (decodeRc != 0) {
                 LOGE("DIAG JNI_BENCHMARK_DECODE_FAILED generated=%lld rc=%d",
                      static_cast<long long>(generated), decodeRc);
                 throw std::runtime_error(
