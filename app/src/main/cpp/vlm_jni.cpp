@@ -499,35 +499,25 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeInit(
             throw std::invalid_argument("nCtx must be positive");
         }
 
-        const int threads = std::max(1, static_cast<int>(nThreads));
+                const int threads = std::max(1, static_cast<int>(nThreads));
 
-        LOGI("DIAG BACKEND_LOAD_START dir=%s",
-             nativeLibraryDir.c_str());
+                LOGI(
+  "DIAG BACKEND_STATIC_INIT_START");
 
-        std::call_once(backendInitFlag, [&]() {
-            ggml_backend_load_all_from_path(
-                    nativeLibraryDir.c_str());
+        std::call_once(backendInitFlag, []() {
+            // Initialize llama.cpp and its statically linked backends.
+            llama_backend_init();
 
             ggml_backend_reg_t cpuReg =
                     ggml_backend_reg_by_name("CPU");
 
             if (!cpuReg) {
                 throw std::runtime_error(
-                        "CPU dynamic backend registration failed");
+                        "CPU static backend registration failed");
             }
 
             LOGI("DIAG BACKEND_CPU_REGISTERED devices=%zu",
                  ggml_backend_reg_dev_count(cpuReg));
-
-            ggml_backend_reg_t openclReg =
-                    ggml_backend_reg_by_name("OPENCL");
-
-            if (openclReg) {
-                LOGI("DIAG BACKEND_OPENCL_REGISTERED devices=%zu",
-                     ggml_backend_reg_dev_count(openclReg));
-            } else {
-                LOGI("DIAG BACKEND_OPENCL_NOT_REGISTERED");
-            }
 
             for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
                 ggml_backend_reg_t reg = ggml_backend_reg_get(i);
@@ -538,9 +528,7 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeInit(
             }
         });
 
-        llama_backend_init();
-
-        LOGI("DIAG BACKEND_LOAD_COMPLETE");
+        LOGI("DIAG BACKEND_STATIC_INIT_COMPLETE");
 
         std::unique_ptr<VlmContext> vlm(new VlmContext());
         vlm->n_threads = threads;
