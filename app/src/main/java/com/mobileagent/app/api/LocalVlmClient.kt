@@ -176,7 +176,7 @@ class LocalVlmClient(
 
         diag("DIAG MODEL_FILES_OK")
 
-                ready = engine.load(
+                        ready = engine.load(
             base.absolutePath,
             mmproj.absolutePath,
             appContext.applicationInfo.nativeLibraryDir,
