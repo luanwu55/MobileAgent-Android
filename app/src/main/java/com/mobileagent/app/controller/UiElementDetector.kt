@@ -247,8 +247,6 @@ object UiElementDetector {
     fun buildElementListText(
         elements: List<UiElement>,
     
-fun buildElementListText(
-    elements: List<UiElement>
 ): String {
     return buildString {
         appendLine("Detected UI elements on screen:")
