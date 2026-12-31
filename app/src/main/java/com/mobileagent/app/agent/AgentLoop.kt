@@ -272,9 +272,11 @@ class AgentLoop(
 
                 currentCoroutineContext().ensureActive()
 
-                val uiElements =
-                    com.mobileagent.app.controller.UiElementDetector
-                        .detectElements()
+                val uiDetection =
+    com.mobileagent.app.controller.UiElementDetector
+        .detectElements()
+
+val uiElements = uiDetection.elements
 
                 annotatedScreenshot =
                     if (uiElements.isNotEmpty()) {
@@ -291,8 +293,11 @@ class AgentLoop(
                     annotatedScreenshot ?: screenshotBefore
 
                 val elementListText =
-                    com.mobileagent.app.controller.UiElementDetector
-                        .buildElementListText(uiElements)
+    com.mobileagent.app.controller.UiElementDetector
+        .buildElementListText(
+            uiElements,
+            uiDetection.windowDiagnostics
+        )
 
                 emit(
     StepResult(
