@@ -1,3 +1,4 @@
+
 name: Build Debug APK
 
 on:
@@ -28,6 +29,11 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build python3
+
       - name: Install Android NDK and CMake
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -35,8 +41,103 @@ jobs:
           "$SDKM" --channel=1 "ndk;30.0.14904198"
           "$SDKM" "cmake;3.22.1"
 
+      - name: Build Android OpenCL link dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK="$ANDROID_HOME/ndk/30.0.14904198"
+          TOOLCHAIN="$NDK/build/cmake/android.toolchain.cmake"
+          SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          SYSROOT_LIB="$SYSROOT/usr/lib/aarch64-linux-android"
+          SYSROOT_INCLUDE="$SYSROOT/usr/include"
+
+          git clone --depth 1 --branch v2024.10.24 \
+            https://github.com/KhronosGroup/OpenCL-Headers.git \
+            "$GITHUB_WORKSPACE/OpenCL-Headers"
+
+          git clone --depth 1 --branch v2024.10.24 \
+            https://github.com/KhronosGroup/OpenCL-ICD-Loader.git \
+            "$GITHUB_WORKSPACE/OpenCL-ICD-Loader"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          cmake_file = Path("OpenCL-ICD-Loader/CMakeLists.txt")
+          content = cmake_file.read_text()
+          old = 'VERSION 1.0.0 SOVERSION "1"'
+          new = 'VERSION "" SOVERSION ""'
+
+          count = content.count(old)
+          if count != 1:
+              raise SystemExit(
+                  f"Unexpected OpenCL ICD Loader CMake version declaration count: {count}"
+              )
+
+          cmake_file.write_text(content.replace(old, new))
+          print("Patched OpenCL ICD Loader SONAME configuration.")
+          PY
+
+          cmake -S OpenCL-ICD-Loader -B opencl-loader-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$GITHUB_WORKSPACE/opencl-loader-output" \
+            -DOPENCL_ICD_LOADER_HEADERS_DIR="$GITHUB_WORKSPACE/OpenCL-Headers" \
+            -DOPENCL_ICD_LOADER_BUILD_SHARED_LIBS=ON \
+            -DENABLE_OPENCL_LAYERS=OFF \
+            -DENABLE_OPENCL_LAYERINFO=OFF \
+            -DBUILD_TESTING=OFF
+
+          cmake --build opencl-loader-build --parallel 2
+
+          LOADER="$(find opencl-loader-output -type f -name 'libOpenCL.so' -print -quit)"
+          if [ -z "$LOADER" ]; then
+            echo "ERROR: Android libOpenCL.so was not produced."
+            find opencl-loader-build -maxdepth 5 -type f
+            exit 1
+          fi
+
+          echo "OpenCL loader: $LOADER"
+          readelf -d "$LOADER" | grep SONAME
+          readelf -d "$LOADER" | grep -q 'Library soname: \[libOpenCL.so\]' || {
+            echo "ERROR: OpenCL loader SONAME is not libOpenCL.so"
+            exit 1
+          }
+
+          mkdir -p "$SYSROOT_LIB" "$SYSROOT_INCLUDE"
+          cp "$LOADER" "$SYSROOT_LIB/libOpenCL.so"
+          cp -R OpenCL-Headers/CL "$SYSROOT_INCLUDE/CL"
+
+          test -f "$SYSROOT_LIB/libOpenCL.so"
+          test -f "$SYSROOT_INCLUDE/CL/cl.h"
+
+          echo "OpenCL headers and link library installed into NDK sysroot."
+          echo "The generic OpenCL loader will NOT be copied into the APK."
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug
+
+      - name: Inspect APK native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+
+          echo "===== APK native libraries ====="
+          unzip -Z1 "$APK" | grep '^lib/arm64-v8a/.*\.so$' | sort
+
+          echo "===== Check OpenCL loader is not packaged ====="
+          if unzip -Z1 "$APK" | grep -q 'lib/arm64-v8a/libOpenCL\.so$'; then
+            echo "ERROR: Generic OpenCL loader must not be packaged."
+            exit 1
+          fi
+
+          echo "===== Check JNI library ====="
+          unzip -Z1 "$APK" | grep -q 'lib/arm64-v8a/libvlmjni\.so$'
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
