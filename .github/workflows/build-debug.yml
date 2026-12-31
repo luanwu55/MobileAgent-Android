@@ -116,9 +116,8 @@ jobs:
           echo "OpenCL headers and link library installed into NDK sysroot."
           echo "The generic OpenCL loader will NOT be copied into the APK."
 
-                   - name: Build Debug APK
-                     run: ./gradlew assembleDebug 
-             --stacktrace --info
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug
 
       - name: Inspect APK native libraries
         shell: bash
