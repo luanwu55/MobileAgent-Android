@@ -308,15 +308,36 @@ struct VlmContext {
     llama_model * model = nullptr;
     llama_context * lctx = nullptr;
     mtmd_context * mctx = nullptr;
+
+    common_chat_templates_ptr chatTemplates;
+
     int n_threads = 4;
     int32_t n_ctx = 8192;
     int32_t n_batch = 512;
 
     ~VlmContext() {
-        if (mctx) mtmd_free(mctx);
-        if (lctx) llama_free(lctx);
-        if (model) llama_model_free(model);
+        // Release chat templates before their associated model.
+        chatTemplates.reset();
+
+        if (mctx) {
+            mtmd_free(mctx);
+            mctx = nullptr;
+        }
+
+        if (lctx) {
+            llama_free(lctx);
+            lctx = nullptr;
+        }
+
+        if (model) {
+            llama_model_free(model);
+            model = nullptr;
+        }
     }
+
+    VlmContext() = default;
+    VlmContext(const VlmContext &) = delete;
+    VlmContext & operator=(const VlmContext &) = delete;
 };
 
 static std::once_flag backendInitFlag;
