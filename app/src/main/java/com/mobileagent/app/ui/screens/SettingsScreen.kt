@@ -684,7 +684,14 @@ private suspend fun runLocalBenchmark(
         val mmproj = java.io.File(dir, entry.mmproj.fileName)
         val engine = LlamaVlmEngine()
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-        if (!engine.load(base.absolutePath, mmproj.absolutePath, threads, 8192)) {
+                if (!engine.load(
+                base.absolutePath,
+                mmproj.absolutePath,
+                context.applicationInfo.nativeLibraryDir,
+                threads,
+                8192
+            )
+        ) {
             error("Failed to load on-device model: ${entry.id}")
         }
         try {
