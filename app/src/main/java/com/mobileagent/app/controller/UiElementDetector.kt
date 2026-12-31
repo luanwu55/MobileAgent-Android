@@ -24,6 +24,7 @@ data class UiDetectionResult(
 object UiElementDetector {
 
     private const val MAX_NODES = 5000
+    private const val MAX_DIAGNOSTICS = 600
 
     fun detectElements(): UiDetectionResult {
         val service = AgentAccessibilityService.instance
@@ -34,6 +35,7 @@ object UiElementDetector {
 
         val elements = mutableListOf<UiElement>()
         val diagnostics = mutableListOf<String>()
+
         var index = 0
         var visitedNodes = 0
 
@@ -46,60 +48,8 @@ object UiElementDetector {
             emptyList()
         }
 
-        if (windows.isNotEmpty()) {
-            diagnostics.add("INTERACTIVE_WINDOWS: ${windows.size}")
-
-            for (window in windows) {
-                try {
-                    val root = window.root
-
-                    diagnostics.add(
-                        buildString {
-                            append("WINDOW")
-                            append(" id=${window.id}")
-                            append(" type=${window.type}")
-                            append(" layer=${window.layer}")
-                            append(" active=${window.isActive}")
-                            append(" focused=${window.isFocused}")
-
-                            if (root != null) {
-                                append(" package=${root.packageName}")
-                                append(" rootClass=${root.className}")
-                                append(" rootChildren=${root.childCount}")
-                            } else {
-                                append(" root=NULL")
-                            }
-                        }
-                    )
-
-                    if (root != null) {
-                        try {
-                            traverseNode(
-                                root,
-                                elements,
-                                { index++ },
-                                { visitedNodes++ },
-                                { visitedNodes < MAX_NODES }
-                            )
-                        } finally {
-                            root.recycle()
-                        }
-                    }
-                } catch (e: Exception) {
-                    diagnostics.add(
-                        "WINDOW_READ_FAILED: ${e.javaClass.simpleName}: ${e.message}"
-                    )
-                } finally {
-                    try {
-                        window.recycle()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-        } else {
-            diagnostics.add(
-                "INTERACTIVE_WINDOWS: EMPTY; using active window fallback"
-            )
+        if (windows.isEmpty()) {
+            diagnostics.add("INTERACTIVE_WINDOWS: EMPTY")
 
             val root = try {
                 service.rootInActiveWindow
@@ -113,7 +63,7 @@ object UiElementDetector {
             if (root != null) {
                 try {
                     diagnostics.add(
-                        "ACTIVE_ROOT package=${root.packageName}" +
+                        "TARGET_WINDOW package=${root.packageName}" +
                             " class=${root.className}" +
                             " children=${root.childCount}"
                     )
@@ -123,7 +73,10 @@ object UiElementDetector {
                         elements,
                         { index++ },
                         { visitedNodes++ },
-                        { visitedNodes < MAX_NODES }
+                        { visitedNodes < MAX_NODES },
+                        0,
+                        "0",
+                        diagnostics
                     )
                 } finally {
                     root.recycle()
@@ -131,10 +84,103 @@ object UiElementDetector {
             } else {
                 diagnostics.add("ACTIVE_ROOT: NULL")
             }
+        } else {
+            diagnostics.add("INTERACTIVE_WINDOWS: ${windows.size}")
+
+            var selectedWindow: AccessibilityWindowInfo? = null
+
+            try {
+                for (window in windows) {
+                    try {
+                        diagnostics.add(
+                            "WINDOW_SUMMARY" +
+                                " id=${window.id}" +
+                                " type=${window.type}" +
+                                " layer=${window.layer}" +
+                                " active=${window.isActive}" +
+                                " focused=${window.isFocused}"
+                        )
+
+                        if (window.isFocused) {
+                            selectedWindow = window
+                            break
+                        }
+                    } catch (e: Exception) {
+                        diagnostics.add(
+                            "WINDOW_SUMMARY_FAILED: " +
+                                "${e.javaClass.simpleName}: ${e.message}"
+                        )
+                    }
+                }
+
+                if (selectedWindow == null) {
+                    selectedWindow = windows.firstOrNull {
+                        try {
+                            it.isActive
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                }
+
+                if (selectedWindow == null) {
+                    diagnostics.add("TARGET_WINDOW: NOT_FOUND")
+                } else {
+                    val root = try {
+                        selectedWindow.root
+                    } catch (e: Exception) {
+                        diagnostics.add(
+                            "TARGET_ROOT_FAILED: " +
+                                "${e.javaClass.simpleName}: ${e.message}"
+                        )
+                        null
+                    }
+
+                    if (root != null) {
+                        try {
+                            diagnostics.add(
+                                "TARGET_WINDOW" +
+                                    " id=${selectedWindow.id}" +
+                                    " package=${root.packageName}" +
+                                    " class=${root.className}" +
+                                    " children=${root.childCount}"
+                            )
+
+                            diagnostics.add("GAME_NODE_TREE_BEGIN")
+
+                            traverseNode(
+                                root,
+                                elements,
+                                { index++ },
+                                { visitedNodes++ },
+                                { visitedNodes < MAX_NODES },
+                                0,
+                                "0",
+                                diagnostics
+                            )
+                        } finally {
+                            root.recycle()
+                        }
+                    } else {
+                        diagnostics.add("TARGET_ROOT: NULL")
+                    }
+                }
+            } finally {
+                for (window in windows) {
+                    try {
+                        window.recycle()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
         }
 
-        diagnostics.add("TOTAL_NODES_VISITED: $visitedNodes")
+        diagnostics.add("GAME_NODES_VISITED: $visitedNodes")
         diagnostics.add("TOTAL_ELEMENTS_DETECTED: ${elements.size}")
+
+        if (visitedNodes >= MAX_NODES) {
+            diagnostics.add("NODE_LIMIT_REACHED: $MAX_NODES")
+        }
 
         return UiDetectionResult(
             elements = elements,
@@ -249,23 +295,72 @@ object UiElementDetector {
         }
     }
 
+    private fun safeValue(value: Any?): String {
+        return try {
+            value?.toString()
+                ?.replace("\n", " ")
+                ?.replace("\r", " ")
+                ?.take(100)
+                ?: ""
+        } catch (e: Exception) {
+            "<ERROR:${e.javaClass.simpleName}>"
+        }
+    }
+
     private fun traverseNode(
         node: AccessibilityNodeInfo,
         elements: MutableList<UiElement>,
-        index: () -> Int,
+        nextIndex: () -> Int,
         onVisited: () -> Unit,
-        canContinue: () -> Boolean
+        canContinue: () -> Boolean,
+        depth: Int,
+        path: String,
+        diagnostics: MutableList<String>
     ) {
         if (!canContinue()) return
 
         onVisited()
 
+        if (diagnostics.size < MAX_DIAGNOSTICS) {
+            try {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+
+                diagnostics.add(
+                    "NODE" +
+                        " depth=$depth" +
+                        " path=$path" +
+                        " class=${safeValue(node.className)}" +
+                        " text=${safeValue(node.text)}" +
+                        " desc=${safeValue(node.contentDescription)}" +
+                        " viewId=${safeValue(node.viewIdResourceName)}" +
+                        " bounds=${bounds.toShortString()}" +
+                        " visible=${node.isVisibleToUser}" +
+                        " clickable=${node.isClickable}" +
+                        " focusable=${node.isFocusable}" +
+                        " focused=${node.isFocused}" +
+                        " scrollable=${node.isScrollable}" +
+                        " enabled=${node.isEnabled}" +
+                        " children=${node.childCount}"
+                )
+            } catch (e: Exception) {
+                diagnostics.add(
+                    "NODE_READ_FAILED path=$path " +
+                        "${e.javaClass.simpleName}: ${e.message}"
+                )
+            }
+        }
+
         try {
+            val text = node.text?.toString() ?: ""
+            val description =
+                node.contentDescription?.toString() ?: ""
+
             val dominated =
                 node.isClickable ||
                     node.isScrollable ||
-                    !node.text.isNullOrBlank() ||
-                    !node.contentDescription.isNullOrBlank()
+                    text.isNotBlank() ||
+                    description.isNotBlank()
 
             if (dominated && node.isVisibleToUser) {
                 val bounds = Rect()
@@ -274,44 +369,70 @@ object UiElementDetector {
                 if (bounds.width() > 10 && bounds.height() > 10) {
                     elements.add(
                         UiElement(
-                            index = index(),
-                            text = node.text?.toString()?.take(50) ?: "",
+                            index = nextIndex(),
+                            text = text.take(50),
                             className = node.className?.toString() ?: "",
                             bounds = bounds,
                             isClickable = node.isClickable,
                             isScrollable = node.isScrollable,
                             contentDescription =
-                                node.contentDescription?.toString()?.take(50) ?: ""
+                                description.take(50)
                         )
                     )
                 }
             }
-
-            val childCount = node.childCount
-
-            for (i in 0 until childCount) {
-                if (!canContinue()) break
-
-                val child = try {
-                    node.getChild(i)
-                } catch (_: Exception) {
-                    null
-                } ?: continue
-
-                try {
-                    traverseNode(
-                        child,
-                        elements,
-                        index,
-                        onVisited,
-                        canContinue
-                    )
-                } finally {
-                    child.recycle()
-                }
+        } catch (e: Exception) {
+            if (diagnostics.size < MAX_DIAGNOSTICS) {
+                diagnostics.add(
+                    "NODE_ELEMENT_READ_FAILED path=$path " +
+                        "${e.javaClass.simpleName}: ${e.message}"
+                )
             }
-        } catch (_: Exception) {
-            // A stale or inaccessible node must not abort the whole scan.
+        }
+
+        val childCount = try {
+            node.childCount
+        } catch (e: Exception) {
+            if (diagnostics.size < MAX_DIAGNOSTICS) {
+                diagnostics.add(
+                    "CHILD_COUNT_FAILED path=$path " +
+                        "${e.javaClass.simpleName}: ${e.message}"
+                )
+            }
+            return
+        }
+
+        for (i in 0 until childCount) {
+            if (!canContinue()) break
+
+            val childPath = "$path.$i"
+
+            val child = try {
+                node.getChild(i)
+            } catch (e: Exception) {
+                if (diagnostics.size < MAX_DIAGNOSTICS) {
+                    diagnostics.add(
+                        "CHILD_READ_FAILED path=$childPath " +
+                            "${e.javaClass.simpleName}: ${e.message}"
+                    )
+                }
+                null
+            } ?: continue
+
+            try {
+                traverseNode(
+                    child,
+                    elements,
+                    nextIndex,
+                    onVisited,
+                    canContinue,
+                    depth + 1,
+                    childPath,
+                    diagnostics
+                )
+            } finally {
+                child.recycle()
+            }
         }
     }
 }
