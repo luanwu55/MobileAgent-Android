@@ -295,12 +295,17 @@ class AgentLoop(
                         .buildElementListText(uiElements)
 
                 emit(
-                    StepResult(
-                        step,
-                        "screenshot",
-                        "Detected ${uiElements.size} UI elements"
-                    )
-                )
+    StepResult(
+        step = step,
+        phase = "screenshot",
+        message = "Detected ${uiElements.size} UI elements",
+        response = if (elementListText.isNotBlank()) {
+            elementListText
+        } else {
+            "ACCESSIBILITY_DIAGNOSTIC: No visible UI elements or readable text were returned."
+        }
+    )
+)
 
                 checkErrorThreshold(infoPool)
 
