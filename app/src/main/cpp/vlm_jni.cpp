@@ -471,7 +471,29 @@ Java_com_mobileagent_app_api_LlamaVlmEngine_nativeInit(
         modelParams.n_gpu_layers = 0;
         vlm->model = llama_model_load_from_file(modelPath.c_str(), modelParams);
         if (!vlm->model) throw std::runtime_error("failed to load base model");
+                // Initialize the model's native chat template from GGUF metadata.
+        const char * modelTemplate =
+                llama_model_chat_template(vlm->model, nullptr);
 
+        if (!modelTemplate || modelTemplate[0] == '\0') {
+            throw std::runtime_error(
+                    "model GGUF does not contain a default chat template");
+        }
+
+        vlm->chatTemplates =
+                common_chat_templates_init(vlm->model, "");
+
+        if (!vlm->chatTemplates) {
+            throw std::runtime_error(
+                    "failed to initialize model chat templates");
+        }
+
+        if (!common_chat_templates_was_explicit(vlm->chatTemplates.get())) {
+            throw std::runtime_error(
+                    "model chat template is not explicitly defined");
+        }
+
+        LOGI("DIAG CHAT_TEMPLATE_INITIALIZED");
         llama_context_params contextParams = llama_context_default_params();
         contextParams.n_ctx = static_cast<uint32_t>(nCtx);
         contextParams.n_batch = static_cast<uint32_t>(vlm->n_batch);
