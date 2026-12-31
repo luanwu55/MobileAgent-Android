@@ -65,7 +65,7 @@ jobs:
 
           cmake_file = Path("OpenCL-ICD-Loader/CMakeLists.txt")
           content = cmake_file.read_text()
-          old = 'VERSION 1.0.0 SOVERSION "1"'
+          old = r'VERSION 1\.0\.0 SOVERSION "1"'
           new = 'VERSION "" SOVERSION ""'
 
           count = content.count(old)
